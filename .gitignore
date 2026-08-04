@@ -1,0 +1,80 @@
+# ---------------------------------------------------------------------------
+# Dependencies
+# ---------------------------------------------------------------------------
+node_modules/
+.pnp/
+.pnp.js
+.yarn/
+
+# ---------------------------------------------------------------------------
+# Build output
+# ---------------------------------------------------------------------------
+dist/
+build/
+out/
+*.tsbuildinfo
+.vite/
+
+# ---------------------------------------------------------------------------
+# Test + coverage artifacts
+# ---------------------------------------------------------------------------
+coverage/
+.nyc_output/
+test-results/
+playwright-report/
+blob-report/
+*.lcov
+tests/performance/results/
+
+# ---------------------------------------------------------------------------
+# Secrets and local configuration
+#
+# .env.example IS committed (it is the config contract).
+# Every concrete .env file is not — it holds real credentials.
+# ---------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+!**/testdata/**/*.key
+secrets/
+.secrets/
+
+# ---------------------------------------------------------------------------
+# Infrastructure state
+#
+# Terraform state can contain plaintext secrets and must never be committed.
+# ---------------------------------------------------------------------------
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+kubeconfig
+*.kubeconfig
+
+# ---------------------------------------------------------------------------
+# Local datastore volumes (bind-mounted by docker-compose)
+# ---------------------------------------------------------------------------
+.data/
+
+# ---------------------------------------------------------------------------
+# Logs
+# ---------------------------------------------------------------------------
+logs/
+*.log
+npm-debug.log*
+yarn-error.log*
+
+# ---------------------------------------------------------------------------
+# Editor / OS noise
+# ---------------------------------------------------------------------------
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.shared.json
+*.swp
+Thumbs.db

@@ -1,0 +1,137 @@
+# =============================================================================
+# ai-assisted-url-shortener — local development stack
+# =============================================================================
+#
+# SCOPE AT PHASE 1: backing datastores only (PostgreSQL + Redis).
+#
+# The `api`, `worker` and `web` services are added in Phase 5 once their
+# Dockerfiles exist. Declaring them now would produce a file that fails on
+# `docker compose up`, which violates the project rule that the tree must be
+# buildable at the end of every phase.
+#
+# Usage:
+#   cp .env.example .env
+#   make up            # start datastores
+#   make ps            # health status
+#   make down          # stop, preserving data
+#   make clean         # stop AND destroy volumes
+#
+# The `version:` key is intentionally absent — it is obsolete in Compose v2 and
+# emits a deprecation warning.
+# =============================================================================
+
+name: ai-assisted-url-shortener
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL — system of record.
+  #
+  # Holds links, API keys, audit log and analytics. Everything in Redis must be
+  # reconstructible from here; losing Redis costs latency, losing Postgres
+  # costs data.
+  #
+  # Pinned to a minor tag rather than `:16` so that a rebuild months from now
+  # reproduces this exact engine. Reproducibility beats automatic patching for
+  # a local dev dependency; production image currency is handled by the
+  # dependency-scanning gate in CI (Phase 6).
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16.4-alpine
+    container_name: aus-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-urlshortener}
+      POSTGRES_USER: ${POSTGRES_USER:-urlshortener}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required - copy .env.example to .env}
+      # Deterministic collation. Left to the host locale, index ordering can
+      # differ between developer machines and CI, producing test failures that
+      # reproduce on one laptop and not another.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # Anything dropped in docker/postgres/initdb.d runs ONCE, on first
+      # initialisation of an empty volume. Schema changes go through versioned
+      # migrations (Phase 4), never through this hook — an init script that
+      # only runs on a virgin volume is invisible to every existing environment.
+      - ./docker/postgres/initdb.d:/docker-entrypoint-initdb.d:ro
+    command:
+      - postgres
+      # Local tuning. Deliberately modest: the point is to surface pool
+      # exhaustion and lock contention during development rather than to mask
+      # them with headroom that production will not have.
+      - -c
+      - max_connections=100
+      - -c
+      - shared_buffers=256MB
+      # Log any statement slower than 200ms so N+1 queries and missing indexes
+      # are visible during development, not during the Phase 12 load test.
+      - -c
+      - log_min_duration_statement=200
+      - -c
+      - log_connections=on
+      - -c
+      - log_disconnections=on
+    healthcheck:
+      # `pg_isready` alone reports ready while the init scripts are still
+      # running; scoping it to the app user and database avoids the race where
+      # migrations start against a half-initialised cluster.
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-urlshortener} -d ${POSTGRES_DB:-urlshortener} -q"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - aus-net
+
+  # ---------------------------------------------------------------------------
+  # Redis — shared cache and rate-limit counter store.
+  #
+  # Explicitly NOT a system of record. Configured to behave like a cache:
+  #
+  #   --appendonly no      Persistence is off. Durability here would be a false
+  #                        promise; the architecture already assumes a cold
+  #                        Redis is survivable (NFR-7).
+  #   --maxmemory-policy   allkeys-lru evicts under pressure rather than
+  #                        returning OOM errors. A cache that starts failing
+  #                        writes when full is worse than one that forgets.
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7.4-alpine
+    container_name: aus-redis
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    command:
+      - redis-server
+      - --appendonly
+      - "no"
+      - --save
+      - ""
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - allkeys-lru
+      # Surface slow commands during development. A single unbounded KEYS or
+      # SMEMBERS on the redirect path would blow the p99 latency budget.
+      - --slowlog-log-slower-than
+      - "10000"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      - aus-net
+
+volumes:
+  postgres-data:
+    name: aus-postgres-data
+
+networks:
+  aus-net:
+    name: aus-net
+    driver: bridge

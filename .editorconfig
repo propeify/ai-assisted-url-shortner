@@ -1,0 +1,40 @@
+# EditorConfig — https://editorconfig.org
+#
+# Normalises whitespace across editors before Prettier/ESLint are wired in
+# (Phase 2). Without this, contributors on different editors produce diffs that
+# are pure whitespace noise, which destroys the reviewability of the AI-assisted
+# change ledger this project is assessed on.
+
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 2
+
+# Make is whitespace-significant: recipe lines MUST begin with a hard tab.
+[Makefile]
+indent_style = tab
+
+[*.mk]
+indent_style = tab
+
+# Go-style tabs are conventional in HCL tooling output.
+[*.{tf,tfvars}]
+indent_style = space
+indent_size = 2
+
+[*.{yml,yaml}]
+indent_style = space
+indent_size = 2
+
+[*.md]
+# Trailing double-space is a hard line break in Markdown.
+trim_trailing_whitespace = false
+
+[*.{sh,bash}]
+indent_style = space
+indent_size = 2
