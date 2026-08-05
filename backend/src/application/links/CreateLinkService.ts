@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
+import type { CodeAllocator } from '../../domain/link/CodeAllocator.js';
 import {
   DestinationUrl,
   type DnsResolver,
@@ -16,7 +17,6 @@ import {
 } from '../../domain/shared/errors.js';
 import type { TieredLinkCache } from '../../infrastructure/cache/TieredLinkCache.js';
 import type { Metrics } from '../../infrastructure/observability/metrics.js';
-import type { ShortCodeGenerator } from '../../infrastructure/security/ShortCodeGenerator.js';
 
 export interface CreateLinkCommand {
   readonly destinationUrl: string;
@@ -30,7 +30,12 @@ export interface CreateLinkCommand {
 export interface CreateLinkDependencies {
   readonly links: LinkRepository;
   readonly cache: TieredLinkCache;
-  readonly generator: ShortCodeGenerator;
+  /**
+   * How an unused code is obtained. `random` (v1.0) or `pool` (v1.1) -- this
+   * service is deliberately written not to care which, beyond sizing its
+   * insert budget.
+   */
+  readonly allocator: CodeAllocator;
   readonly dnsResolver: DnsResolver;
   readonly metrics: Metrics;
   readonly urlPolicy: UrlPolicy;
@@ -144,20 +149,41 @@ export class CreateLinkService {
   }
 
   /**
-   * Generate a code, retrying on collision.
+   * Allocate a code and insert, retrying on collision.
    *
-   * The retry loop is the mechanism that makes the keyspace analysis work.
-   * Collisions across the corpus are CERTAIN at scale (see ShortCodeGenerator);
-   * what makes that harmless is that each individual attempt collides with
-   * probability ~2.8e-5, so the loop essentially never runs twice.
+   * TWO STRATEGIES, ONE LOOP, DIFFERENT BUDGETS.
+   *
+   * `random` (v1.0): the loop is the mechanism that makes the keyspace
+   * analysis work. Collisions across the corpus are CERTAIN at scale (see
+   * ShortCodeGenerator); what makes that harmless is that each individual
+   * attempt collides with probability ~2.8e-5, so the loop essentially never
+   * runs twice. The budget is `maxRetries`.
+   *
+   * `pool` (v1.1): the allocator claimed the code under a row lock, so it was
+   * unissued at the moment it was handed over and a retry is not needed to
+   * make the design correct. The budget is nonetheless TWO rather than one,
+   * for a single residual case: a pooled code can collide with an existing
+   * CUSTOM ALIAS, which was never drawn from the pool and so was never removed
+   * from it. That is astronomically unlikely and permanently possible, and a
+   * budget of one would turn it into a user-visible 500.
+   *
+   * Note the unique constraint is still the arbiter in both modes (ADR-0010).
+   * The pool narrows what can conflict; it does not license trusting the
+   * application over the database.
    */
   private async insertWithGeneratedCode(
     command: CreateLinkCommand,
     destination: DestinationUrl,
     _now: Date,
   ): Promise<Link> {
-    for (let attempt = 0; attempt < this.deps.maxRetries; attempt += 1) {
-      const candidate = this.deps.generator.generate();
+    const budget = this.deps.allocator.strategy === 'pool' ? 2 : this.deps.maxRetries;
+
+    for (let attempt = 0; attempt < budget; attempt += 1) {
+      /* Pool exhaustion throws out of here rather than returning null. That is
+         intentional: it is a distinct, actionable failure (CODE_POOL_EXHAUSTED,
+         503) and must not be flattened into the generic exhausted-retries
+         error, which says something quite different about what went wrong. */
+      const candidate = await this.deps.allocator.allocate();
 
       /* Skip a generated code that collides with a reserved route. Astronomically
          unlikely, but a redirect shadowing /health would be a genuinely
@@ -183,6 +209,6 @@ export class CreateLinkService {
     /* Fail loudly. Widening the search or overwriting would risk reassigning a
        code already in use, silently redirecting existing traffic elsewhere. */
     this.deps.metrics.codeGenerationExhausted.inc();
-    throw new CodeGenerationExhaustedError(this.deps.maxRetries);
+    throw new CodeGenerationExhaustedError(budget);
   }
 }

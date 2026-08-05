@@ -1,5 +1,18 @@
 {{- if .Values.podDisruptionBudget.enabled }}
-{{- if lt (int .Values.podDisruptionBudget.minAvailable) (int .Values.autoscaling.minReplicas) }}
+{{- $floor := int (include "url-shortener.api.replicaFloor" .) }}
+{{- $minAvailable := int (include "url-shortener.api.pdbMinAvailable" .) }}
+{{- if lt $floor 2 }}
+# NO API PodDisruptionBudget at this replica floor, and that is a decision
+# rather than an omission.
+#
+# With a single replica every possible budget is unsatisfiable: minAvailable 1
+# blocks the eviction outright, so a node drain or a cluster upgrade hangs
+# indefinitely on a pod that can never be safely removed. A single-replica
+# deployment has no availability to protect in the first place — that is what
+# the replica count already said.
+#
+# infrastructure/environments/dev/values.yaml lands here (replicaCount 1).
+{{- else if lt $minAvailable $floor }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -12,11 +25,11 @@ spec:
   # would authorise twenty simultaneous evictions — a rolling outage that the
   # eviction API would happily grant.
   #
-  # The value keeps two replicas serving through any voluntary disruption.
-  # Combined with 3-AZ spread, that means an AZ loss and a node drain can
-  # coincide without leaving the Tier 0 redirect path on a single pod, which is
-  # one OOM-kill from a full outage on a 99.95% target.
-  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  # Keeping this strictly below the replica floor is what makes any voluntary
+  # eviction possible at all. Combined with 3-AZ spread it means an AZ loss and
+  # a node drain can coincide without leaving the Tier 0 redirect path on a
+  # single pod, which is one OOM-kill from a full outage on a 99.95% target.
+  minAvailable: {{ $minAvailable }}
   selector:
     matchLabels:
       {{- include "url-shortener.api.selectorLabels" . | nindent 6 }}
@@ -24,7 +37,7 @@ spec:
   # stops a node drain stalling on pods that will never recover.
   unhealthyPodEvictionPolicy: AlwaysAllow
 {{- else }}
-{{- fail (printf "podDisruptionBudget.minAvailable (%v) must be LESS than autoscaling.minReplicas (%v), or no voluntary eviction is ever permitted and every node drain deadlocks." .Values.podDisruptionBudget.minAvailable .Values.autoscaling.minReplicas) }}
+{{- fail (printf "podDisruptionBudget.minAvailable (%v) must be strictly LESS than the API replica floor (%v), or no voluntary eviction is ever permitted and every node drain deadlocks. The floor is autoscaling.minReplicas when autoscaling is enabled, otherwise the effective replicaCount. Leave minAvailable unset to derive it as floor-1." $minAvailable $floor) }}
 {{- end }}
 {{- end }}
 {{- if .Values.worker.enabled }}

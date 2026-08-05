@@ -29,7 +29,12 @@ const createLinkSchema = {
     required: ['url'],
     additionalProperties: false,
     properties: {
-      url: { type: 'string', minLength: 1, maxLength: 2048 },
+      /* Absolute transport ceiling only -- deliberately ABOVE the configurable
+         URL_MAX_LENGTH so the domain validator owns the length policy and the
+         rejection is consistently UNSAFE_URL/too_long. Duplicating the limit
+         here made the error code depend on which check happened to fire
+         first, which changed with configuration. */
+      url: { type: 'string', minLength: 1, maxLength: 8192 },
       alias: { type: 'string', minLength: 1, maxLength: 64 },
       expiresAt: { type: 'string', format: 'date-time' },
       redirectStatus: { type: 'integer', enum: [301, 302, 307, 308] },

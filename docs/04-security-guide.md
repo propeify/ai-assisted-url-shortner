@@ -85,14 +85,91 @@ service that never fetches the destination (TR-5, documented on
 | `Referrer-Policy: no-referrer`  | On the redirect, so destinations do not learn the short URL path       |
 | Metadata bounded                | max 20 properties × 512 chars, so `metadata` cannot be used as free storage |
 
-### Known gaps (declared, not hidden)
+---
 
-| Gap                                                                 | Risk                                                       |
-| ------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `RateLimiter.consumeRedirect` is never called from the redirect route | No per-IP limit on the enumeration/scan path; the negative cache is the only mitigation in-process |
-| `Idempotency-Key` is contract + schema only, no handler              | A retried create can mint a second link (A-4 unfulfilled)  |
-| No reputation feed (FR-23)                                           | Malicious destinations are caught by report, not proactively |
-| DNS rebinding (TR-5)                                                 | A name validated at creation can point inward later        |
+## 2a. Residual risks — accepted, not solved
+
+Four risks survive every control above. They are listed here rather than buried
+because an undeclared gap reads as an oversight while a declared one reads as a
+decision, and because an operator needs to know which "vulnerabilities" are
+already priced in.
+
+### R-1 · DNS-rebinding TOCTOU (TR-5) — **cannot be closed here**
+
+`assertResolvesSafely` resolves the destination hostname at **creation time** and
+rejects if any resolved address is private. An attacker who controls the
+authoritative nameserver can return a public address during that check and a
+private one afterwards, on a short TTL. A name that passed validation then points
+inward when a consumer eventually follows the link.
+
+Closing this fully requires pinning the validated IP and enforcing it at
+**connection** time — which is only possible inside the component that actually
+makes the request. This service never fetches destinations; it only issues a
+302. The gap is therefore structural, not an implementation shortfall.
+
+| Property        | Value                                                                 |
+| --------------- | --------------------------------------------------------------------- |
+| Reduces to      | A strong filter against opportunistic abuse                            |
+| Does not stop   | A determined attacker with their own nameserver                        |
+| Compensating    | `url_rejected_total{reason="private_network"}` surfaces probing; audit log identifies the key |
+| Documented at   | `backend/src/domain/link/DestinationUrl.ts`, on the method itself       |
+
+### R-2 · Open redirect — inherent to the product
+
+The service accepts a URL from one party and gets another to follow it. That is
+the product definition. It cannot be designed away, only managed: ingress
+validation, opaque codes, per-key rate limits, an append-only audit log, and a
+takedown kill switch ([runbook §12](03-operations-runbook.md)).
+
+The consequence is reputational and existential (PR-1): sustained phishing abuse
+gets the domain blocklisted by browsers, which kills every link in the corpus
+simultaneously. The mitigation is **takedown latency**, not prevention.
+
+### R-3 · Local-cache invalidation lag — up to 5 seconds
+
+`TieredLinkCache.invalidate` clears the in-process cache on the replica handling
+the delete, and the Redis entry globally. It cannot clear the in-process cache on
+**other** replicas — there is no broadcast channel, and a pub/sub invalidation
+channel was considered and rejected for v1 (it introduces its own
+ordering-and-delivery problem).
+
+A deleted or revoked link therefore keeps redirecting on other replicas for up to
+`LOCAL_CACHE_TTL_MS` (**5,000 ms**). During an active phishing takedown, restart
+the replicas after the delete to collapse the window to zero; the delete is
+already persisted, so this is safe.
+
+The same shape applies to API keys: revocation takes effect within
+`API_KEY_CACHE_TTL_SECONDS` (**60 s**). That TTL is the revocation window, not a
+performance setting.
+
+### R-4 · Rate limiting fails **open**
+
+When Redis is unavailable the limiter cannot count, and the default
+(`RATE_LIMIT_FAIL_CLOSED=false`) is to allow the request and record the
+degradation. During a Redis outage there is effectively **no rate limiting on the
+write path**.
+
+This is the correct default — failing closed would convert a cache outage into a
+total outage, the exact coupling the architecture exists to avoid — but it is a
+genuine security trade. A deployment under active attack should set
+`RATE_LIMIT_FAIL_CLOSED=true` and revert it once Redis is healthy
+([runbook §9](03-operations-runbook.md)).
+
+Compounding it: **the redirect path never calls the limiter at all**.
+`RateLimiter.consumeRedirect` is implemented and never invoked from
+`http/routes/redirect.ts`, so `RATE_LIMIT_REDIRECT_PER_IP_PER_MIN` has no effect.
+The negative cache (`CACHE_NEGATIVE_TTL_SECONDS`) is the only in-process
+mitigation against an enumeration scan; edge or WAF rate limiting must cover the
+rest.
+
+### Other declared gaps
+
+| Gap                                                    | Risk                                                        |
+| ------------------------------------------------------ | ----------------------------------------------------------- |
+| `Idempotency-Key` is contract + schema only, no handler | A retried create can mint a second link (A-4 unfulfilled)   |
+| No reputation feed (FR-23)                              | Malicious destinations are caught by report, not proactively |
+| Security gates in CI have **never executed**            | gitleaks, Trivy, SBOM and the non-root assertion are unproven ([10-production-readiness](10-production-readiness.md) blockers 1–2) |
+| `TRUST_PROXY=false` by default                          | Behind a load balancer this must be enabled or `request.ip` is the LB's; enabling it on an internet-facing listener lets any client spoof its source IP |
 
 ---
 
@@ -164,11 +241,11 @@ That is the feature ([ADR 0008](adr/0008-no-raw-ip-storage.md)), not damage.
 
 | Class                                        | Severity | First action                              |
 | -------------------------------------------- | -------- | ----------------------------------------- |
-| Malicious link reported / phishing            | High     | Take the link down — [runbook §10](03-operations-runbook.md) |
-| API key leaked                                | High     | Revoke the key; audit its links           |
+| Malicious link reported / phishing            | High     | Take the link down — [runbook §12](03-operations-runbook.md) |
+| API key leaked                                | High     | Revoke the key; audit its links — §4.3    |
 | Pepper or visitor secret suspected compromised | Critical | §3 rotation; treat stored hashes as exposed |
 | SSRF probing (`url_rejected_total{reason="private_network"}` spike) | Medium | Confirm rejections, identify the key, consider revocation |
-| Enumeration scan (404 flood)                  | Medium   | Confirm negative cache is absorbing it; add edge rate limiting (§2 known gaps) |
+| Enumeration scan (404 flood)                  | Medium   | Confirm negative cache is absorbing it; add edge rate limiting (R-4) |
 | Data exposure via logs                        | High     | Rotate anything logged; fix the log site   |
 
 ### 4.2 Procedure
@@ -190,7 +267,63 @@ That is the feature ([ADR 0008](adr/0008-no-raw-ip-storage.md)), not damage.
    requirement, not a to-do. If it revealed a documentation gap, it becomes a
    runbook entry.
 
-### 4.3 What to tell a registrar or browser-safety vendor
+### 4.3 Compromised API key
+
+A key is compromised when it appears in a public repository, a log export, a
+support ticket, a browser bundle, or a customer says so. Assume all of them are
+real until proven otherwise; the cost of an unnecessary revocation is one
+reissue.
+
+| Step | Action                                                                                          | Detail                                                                 |
+| ---- | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| 1    | **Revoke.** Set `api_keys.revoked_at`                                                            | `PostgresApiKeyRepository.revoke`, scoped by `owner_id` in the statement |
+| 2    | **Know the window.** Verified keys are cached for `API_KEY_CACHE_TTL_SECONDS` (60 s)             | The key keeps working for up to a minute. Quote that number in the incident notes rather than guessing |
+| 3    | **Scope.** `audit_log` → every `link.create` by that `actor_id`                                   | Append-only, so nothing can have been erased                            |
+| 4    | **Triage the links.** Review every destination created since the plausible compromise date        | Delete anything malicious ([runbook §12](03-operations-runbook.md)); each delete carries its own 5 s cache window (R-3) |
+| 5    | **Reissue.** Mint a replacement and hand it over once, out of band                                | The plaintext exists exactly once, in the creation response             |
+| 6    | **Confirm.** The old key returns **401**; the new one returns 201 on a create                     | All authentication failures return an identical 401 by design, so a 401 alone does not tell you *why* — confirm from `auth_failures_total{reason}` |
+
+What is **not** required: rotating `API_KEY_HASH_PEPPER`. One leaked key does not
+expose the pepper, and rotating it naively would revoke every other key in the
+system (§3.2). Rotate the pepper only if the `api_keys` table itself or the
+secret store is believed exposed.
+
+If keys are leaking repeatedly from one tenant, the problem is their handling,
+not this system — but the per-key rate limit
+(`RATE_LIMIT_WRITE_PER_KEY_PER_MIN`) bounds what a leaked key can do in the
+interval before anyone notices, which is the point of scoping limits per key
+rather than per IP.
+
+### 4.4 Active phishing campaign
+
+Distinct from a single reported link: a campaign means many links, usually from
+one or a few keys, and the clock that matters is the browser-safety vendors'.
+
+**Priority order is fixed:** stop the bleeding, then remove what is live, then
+investigate. Reversing steps 1 and 2 is the common mistake — deleting links one
+at a time while the source keeps minting new ones does not converge.
+
+1. **Revoke the source key(s) first** (§4.3 step 1). Until this is done, every
+   takedown is a race against creation.
+2. **Enumerate**: `audit_log` → `link.create` by that `actor_id`; `links` →
+   everything for that `owner_id`. Export both before any cleanup.
+3. **Delete in bulk**, then wait out `LOCAL_CACHE_TTL_MS` (5 s) or restart the
+   replicas to collapse the window (R-3).
+4. **Verify a sample** returns **410**, from more than one replica.
+5. **Consider `RATE_LIMIT_FAIL_CLOSED=true`** if Redis is also unhealthy —
+   otherwise there is no write-path limiting at all during the incident (R-4).
+6. **Contact the vendors before they contact you.** A domain that self-reports a
+   handled incident is treated differently from one that is discovered. §4.5 is
+   what they will ask for.
+7. **Preserve everything.** `audit_log` has no UPDATE or DELETE path
+   specifically so this record cannot be cleaned up under pressure.
+
+The failure mode to avoid is quietly deleting links and hoping. If the domain is
+blocklisted, **every link in the corpus dies at once** — including every
+legitimate customer's — and recovery is a delisting process measured in days, not
+a deploy.
+
+### 4.5 What to tell a registrar or browser-safety vendor
 
 They will ask for: the link, when it was created, by which principal, when it
 was removed, and what prevents recurrence. All five come from `audit_log` plus

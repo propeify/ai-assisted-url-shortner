@@ -45,8 +45,7 @@ beforeAll(async () => {
   const otherOwnerId = await insertOwner(ctx.db);
 
   apiKey = (await insertApiKey(ctx.db, ownerId, { hasher: ctx.apiKeyHasher })).plaintext;
-  otherApiKey = (await insertApiKey(ctx.db, otherOwnerId, { hasher: ctx.apiKeyHasher }))
-    .plaintext;
+  otherApiKey = (await insertApiKey(ctx.db, otherOwnerId, { hasher: ctx.apiKeyHasher })).plaintext;
   readOnlyKey = (
     await insertApiKey(ctx.db, ownerId, {
       hasher: ctx.apiKeyHasher,
@@ -223,16 +222,19 @@ describe('reserved aliases', () => {
    * or, worse, look like one. Rejected with 409 rather than 422 because the
    * alias is well-formed; it is simply not available.
    */
-  it.each(['admin', 'health', 'metrics', 'docs'])('rejects the reserved alias %s', async (alias) => {
-    const response = await harness.app.inject({
-      method: 'POST',
-      url: '/api/v1/links',
-      headers: { 'x-api-key': apiKey },
-      payload: { url: 'https://93.184.216.34/reserved', alias },
-    });
-    const problem = expectProblem(response, { status: 409, code: 'ALIAS_UNAVAILABLE' });
-    expect(problem.errors).toMatchObject({ reason: 'reserved' });
-  });
+  it.each(['admin', 'health', 'metrics', 'docs'])(
+    'rejects the reserved alias %s',
+    async (alias) => {
+      const response = await harness.app.inject({
+        method: 'POST',
+        url: '/api/v1/links',
+        headers: { 'x-api-key': apiKey },
+        payload: { url: 'https://93.184.216.34/reserved', alias },
+      });
+      const problem = expectProblem(response, { status: 409, code: 'ALIAS_UNAVAILABLE' });
+      expect(problem.errors).toMatchObject({ reason: 'reserved' });
+    },
+  );
 
   it('rejects a reserved alias regardless of case', async () => {
     const response = await harness.app.inject({
@@ -350,7 +352,7 @@ describe('tenant isolation', () => {
    * ids and learn which ones are real. The response must be identical to the
    * one for an id that does not exist at all.
    */
-  it('hides another tenant\'s link behind a 404 on read', async () => {
+  it("hides another tenant's link behind a 404 on read", async () => {
     const foreign = await harness.app.inject({
       method: 'GET',
       url: `/api/v1/links/${ownedLinkId}`,

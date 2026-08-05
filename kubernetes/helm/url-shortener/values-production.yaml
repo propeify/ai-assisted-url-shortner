@@ -28,7 +28,9 @@ api:
       cpu: 500m
       memory: 512Mi
     limits:
-      cpu: "2"
+      # No cpu key. See the note in values.yaml: CFS throttling stalls the
+      # event loop and lands straight in the p99 the redirect tier is measured
+      # on. Memory is limited because a leak must be bounded to one pod.
       memory: 1Gi
   topologySpread:
     enabled: true

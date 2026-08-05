@@ -171,15 +171,24 @@ spec:
               cpu: 250m
               memory: 256Mi
             limits:
-              # 4x the request, not a tight ceiling. CFS throttling on a
-              # latency-sensitive event loop shows up directly as p99 tail, so
-              # the limit exists to contain a runaway process, not to shape
-              # normal traffic. The request is what the scheduler and the HPA
-              # actually reason about.
-              cpu: "1"
-              # Memory limit == a real ceiling because memory is incompressible:
-              # exceeding it must OOM-kill one pod rather than push the node
-              # into reclaim and degrade every pod on it.
+              # NO cpu key here, deliberately.
+              #
+              # A CPU limit is enforced as a CFS quota: once the container
+              # exhausts its slice, the kernel refuses to schedule it until the
+              # next 100ms period begins. On a single-threaded event loop that
+              # is not graceful degradation, it is a hard stall that lands
+              # straight in the p99 — the exact number the Tier 0 redirect path
+              # is measured on (25ms budget, 99.95% availability). Throttling
+              # starts well below average utilisation of the limit, because
+              # request-response traffic is bursty by construction.
+              #
+              # The request is what the scheduler places against and what the
+              # HPA scales on; capacity growth is handled by adding replicas,
+              # not by capping each one.
+              #
+              # Memory IS limited, because memory is incompressible: exceeding
+              # it must OOM-kill this one pod rather than push the node into
+              # reclaim and degrade every pod sharing it.
               memory: 512Mi
           # Liveness asks one question: is the event loop still turning?
           # It deliberately hits /live, which performs NO dependency checks.

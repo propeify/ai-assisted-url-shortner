@@ -5,12 +5,15 @@ import { ResolveLinkService } from './application/links/ResolveLinkService.js';
 import { AuthenticateApiKey } from './application/auth/AuthenticateApiKey.js';
 import { ClickRecorder } from './application/analytics/ClickRecorder.js';
 import type { Env } from './config/env.js';
+import type { CodeAllocator } from './domain/link/CodeAllocator.js';
 import type { UrlPolicy } from './domain/link/DestinationUrl.js';
 import type { LinkRepository } from './domain/link/LinkRepository.js';
 import type { ShortCodePolicy } from './domain/link/ShortCode.js';
 import type { AnalyticsRepository } from './domain/analytics/ClickEvent.js';
 import { AuditLog } from './infrastructure/audit/AuditLog.js';
 import { TieredLinkCache } from './infrastructure/cache/TieredLinkCache.js';
+import { PoolCodeAllocator } from './infrastructure/codes/PoolCodeAllocator.js';
+import { RandomCodeAllocator } from './infrastructure/codes/RandomCodeAllocator.js';
 import { createDatabase, type Database } from './infrastructure/db/pool.js';
 import { PostgresAnalyticsRepository } from './infrastructure/db/PostgresAnalyticsRepository.js';
 import { PostgresApiKeyRepository } from './infrastructure/db/PostgresApiKeyRepository.js';
@@ -48,6 +51,17 @@ export interface AppContext {
   readonly audit: AuditLog;
   readonly authenticate: AuthenticateApiKey;
   readonly rateLimiter: RateLimiter;
+  readonly codeAllocator: CodeAllocator;
+  /**
+   * The pool adapter, or null when CODE_STRATEGY=random.
+   *
+   * Exposed concretely (not as `CodeAllocator`) because the refill job needs
+   * `refill`/`countUnclaimed`, which are pool-specific and have no meaning for
+   * the random strategy. Null is the signal the worker uses to skip the job
+   * entirely -- there is nothing to refill and, on a v1.0 database, possibly no
+   * table to refill it in.
+   */
+  readonly codePool: PoolCodeAllocator | null;
   readonly createLink: CreateLinkService;
   readonly resolveLink: ResolveLinkService;
   readonly clickRecorder: ClickRecorder;
@@ -126,7 +140,13 @@ export function buildContext(env: Env): AppContext {
   };
 
   const codePolicy: ShortCodePolicy = {
-    minLength: Math.min(env.CUSTOM_ALIAS_MIN_LENGTH, env.SHORT_CODE_LENGTH),
+    /* CODE_POOL_LENGTH participates even when the pool is off. The redirect
+       path parses a code against this policy before any lookup, so a policy
+       whose minimum exceeds the pooled length would 422 every pool-issued code
+       the moment the flag flipped -- and, worse, would keep doing so after a
+       rollback for codes already issued. Widening here costs nothing and makes
+       the two strategies mutually resolvable by construction. */
+    minLength: Math.min(env.CUSTOM_ALIAS_MIN_LENGTH, env.SHORT_CODE_LENGTH, env.CODE_POOL_LENGTH),
     maxLength: env.CUSTOM_ALIAS_MAX_LENGTH,
     reservedCodes: new Set(env.RESERVED_CODES.map((c) => c.toLowerCase())),
   };
@@ -155,6 +175,30 @@ export function buildContext(env: Env): AppContext {
     alphabet: env.SHORT_CODE_ALPHABET,
     length: env.SHORT_CODE_LENGTH,
   });
+
+  /* --- Code allocation strategy (v1.1 migration) -------------------------- */
+  /* The ONLY place the strategy is chosen. Everything downstream -- the
+     creation service, the worker job, the tests -- receives a `CodeAllocator`
+     and has no way to ask which one it got beyond `strategy`. That is what
+     reduces the cutover to this branch. */
+  const codePool =
+    env.CODE_STRATEGY === 'pool'
+      ? new PoolCodeAllocator({
+          db,
+          metrics,
+          /* Same CSPRNG as v1.0, at the pool length. Pooled codes MUST NOT be
+             sequential: enumerability is a security property, not an aesthetic
+             one (ADR-0004). Pre-generating them changes when the randomness is
+             drawn, never whether it is. */
+          generator: new ShortCodeGenerator({
+            alphabet: env.SHORT_CODE_ALPHABET,
+            length: env.CODE_POOL_LENGTH,
+          }),
+        })
+      : null;
+
+  const codeAllocator: CodeAllocator = codePool ?? new RandomCodeAllocator(generator);
+
   const dnsResolver = new NodeDnsResolver(env.SSRF_DNS_TIMEOUT_MS);
 
   const rateLimiter = new RateLimiter({
@@ -181,7 +225,7 @@ export function buildContext(env: Env): AppContext {
   const createLink = new CreateLinkService({
     links,
     cache,
-    generator,
+    allocator: codeAllocator,
     dnsResolver,
     metrics,
     urlPolicy,
@@ -222,6 +266,8 @@ export function buildContext(env: Env): AppContext {
     audit,
     authenticate,
     rateLimiter,
+    codeAllocator,
+    codePool,
     createLink,
     resolveLink,
     clickRecorder,

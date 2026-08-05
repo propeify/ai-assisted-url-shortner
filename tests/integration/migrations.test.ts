@@ -99,6 +99,23 @@ async function snapshot(pool: pg.Pool, schemaName: string): Promise<SchemaSnapsh
   };
 }
 
+/**
+ * Roll the schema all the way back.
+ *
+ * `down` reverses ONE migration -- the last applied -- which is the right
+ * granularity for an incident. A full-reversal assertion therefore has to
+ * iterate, and it has to iterate rather than count files, because a migration
+ * added later must be included automatically or this test silently stops
+ * checking the newest rollback script, which is the one most likely to be wrong.
+ */
+async function rollBackAll(url: string): Promise<number> {
+  for (let applied = 0; applied < 50; applied += 1) {
+    const output = await runMigration(url, 'down');
+    if (output.includes('No migrations to roll back')) return applied;
+  }
+  throw new Error('Rollback did not terminate after 50 migrations');
+}
+
 async function objectCount(pool: pg.Pool, schemaName: string): Promise<number> {
   const result = await pool.query<{ count: string }>(
     `SELECT count(*)::text AS count
@@ -109,7 +126,7 @@ async function objectCount(pool: pg.Pool, schemaName: string): Promise<number> {
   return Number.parseInt(result.rows[0]?.count ?? '0', 10);
 }
 
-describe('001_initial_schema', () => {
+describe('schema migrations', () => {
   it('produces an identical schema after up -> down -> up', async () => {
     await runMigration(scratchUrl, 'up');
     const afterFirstUp = await snapshot(scratch, schema);
@@ -118,7 +135,10 @@ describe('001_initial_schema', () => {
     expect(afterFirstUp.tables.length).toBeGreaterThan(5);
     expect(afterFirstUp.indexes.length).toBeGreaterThan(5);
 
-    await runMigration(scratchUrl, 'down');
+    const rolledBack = await rollBackAll(scratchUrl);
+    /* Both migrations, not just the newest. A count of 1 would mean 002's
+       rollback ran and 001's never did. */
+    expect(rolledBack).toBeGreaterThanOrEqual(2);
 
     /* The rollback must leave NOTHING behind except the runner's own bookkeeping
        table. A forgotten `DROP TABLE` here becomes an object that the next `up`
@@ -167,7 +187,58 @@ describe('001_initial_schema', () => {
     const output = await runMigration(scratchUrl, 'status');
 
     expect(output).toContain('001_initial_schema.sql');
+    expect(output).toContain('002_code_pool.sql');
     expect(output).not.toContain('MODIFIED SINCE APPLIED');
     expect(output).not.toContain('PENDING');
+  });
+
+  /**
+   * 002 is ADDITIVE, and that is the property the whole migration plan rests
+   * on: rollback is a flag flip precisely because `links` was not touched.
+   * Asserted structurally rather than by reading the SQL, so an `ALTER TABLE
+   * links` smuggled into a later edit of 002 fails here rather than in
+   * production.
+   */
+  it('adds code_pool without altering links', async () => {
+    const poolColumns = await scratch.query<{ column_name: string; is_nullable: string }>(
+      `SELECT column_name, is_nullable FROM information_schema.columns
+        WHERE table_schema = $1 AND table_name = 'code_pool' ORDER BY column_name`,
+      [schema],
+    );
+    expect(poolColumns.rows).toEqual([
+      { column_name: 'claimed_at', is_nullable: 'YES' },
+      { column_name: 'code', is_nullable: 'NO' },
+    ]);
+
+    /* The partial index is what keeps the claim at constant cost as the pool
+       drains. A full index would still answer the query, so only the predicate
+       distinguishes the two. */
+    const indexes = await scratch.query<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes
+        WHERE schemaname = $1 AND indexname = 'code_pool_unclaimed_idx'`,
+      [schema],
+    );
+    expect(indexes.rows[0]?.indexdef).toContain('WHERE (claimed_at IS NULL)');
+
+    /* `links` still has exactly the v1.0 columns -- no code_pool reference,
+       no allocation-strategy marker, nothing to backfill. */
+    const linkColumns = await scratch.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns
+        WHERE table_schema = $1 AND table_name = 'links' ORDER BY column_name`,
+      [schema],
+    );
+    expect(linkColumns.rows.map((r) => r.column_name)).toEqual([
+      'created_at',
+      'deleted_at',
+      'destination_url',
+      'expires_at',
+      'id',
+      'is_custom_alias',
+      'metadata',
+      'owner_id',
+      'redirect_status',
+      'short_code',
+      'status',
+    ]);
   });
 });

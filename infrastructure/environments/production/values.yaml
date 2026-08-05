@@ -1,0 +1,17 @@
+# Helm values — production
+# Only environment-specific overrides. Shared defaults live in the chart.
+environment: production
+replicaCount: 3
+autoscaling: { enabled: true, minReplicas: 3, maxReplicas: 20, targetCPUUtilizationPercentage: 60 }
+podDisruptionBudget: { enabled: true, minAvailable: 2 }
+resources:
+  # No CPU limit: throttling the redirect path to enforce a ceiling directly
+  # harms the p99 this service is measured on. The request reserves capacity;
+  # the HPA handles growth. Memory IS limited, because a leak must be bounded.
+  requests: { cpu: 500m, memory: 512Mi }
+  limits: { memory: 1Gi }
+config:
+  LOG_LEVEL: info
+  LOG_PRETTY: 'false'
+  SSRF_BLOCK_PRIVATE_NETWORKS: 'true'
+  RATE_LIMIT_ENABLED: 'true'

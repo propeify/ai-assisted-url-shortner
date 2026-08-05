@@ -64,6 +64,19 @@ export async function buildServer(ctx: AppContext): Promise<AppServer> {
         : randomUUID();
     },
     disableRequestLogging: false,
+    /* Fastify's default ajv config sets `removeAdditional: true`, which
+       silently STRIPS unknown body properties rather than rejecting them.
+       That makes `additionalProperties: false` in a route schema a no-op, and
+       it means a client that misspells `alias` as `aliass` gets a 201 with a
+       generated code and no indication anything was wrong. Rejecting is the
+       safer contract: a typo in a request should fail loudly. */
+    ajv: {
+      customOptions: {
+        removeAdditional: false,
+        coerceTypes: 'array',
+        allErrors: false,
+      },
+    },
     /* Bound the body size. The API accepts small JSON documents; anything
        larger is either a mistake or an attempt to exhaust memory. */
     bodyLimit: 64 * 1024,

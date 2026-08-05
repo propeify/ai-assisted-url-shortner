@@ -10,6 +10,22 @@
 nameOverride: ""
 fullnameOverride: ""
 
+# -----------------------------------------------------------------------------
+# Top-level compatibility keys.
+#
+# infrastructure/environments/<env>/values.yaml sets `replicaCount`, `resources`
+# and `environment` at the ROOT of the values tree, not under `api`. Helm merges
+# unknown keys silently, so without these being read the production file's
+# resource block — including its deliberate omission of a CPU limit — would be
+# accepted, ignored, and never reported. Declared here so the override contract
+# is visible rather than implied.
+#
+# Null/empty means "not overridden"; the api.* values below are then used.
+# -----------------------------------------------------------------------------
+replicaCount: null
+resources: {}
+environment: ""
+
 image:
   repository: ghcr.io/example-org/ai-assisted-url-shortener/backend
   # Empty means "use .Chart.AppVersion". CD overrides this with an immutable
@@ -38,10 +54,23 @@ api:
       cpu: 250m
       memory: 256Mi
     limits:
-      # Deliberately loose relative to the request. CFS throttling on an event
-      # loop shows up as p99 tail latency; the limit is a runaway guard, not a
-      # traffic shaper.
-      cpu: "1"
+      # NO CPU LIMIT, and this is the deliberate part.
+      #
+      # A CPU limit is enforced by CFS quota: once the pod exhausts its slice
+      # the kernel stops scheduling it until the next 100ms period. On a
+      # single-threaded event loop that is not "slower under load", it is a
+      # hard stall visible directly in the p99 — the number this service is
+      # measured on (25ms redirect budget, 99.95% redirect tier). Throttling
+      # happens at average utilisation well below the limit, because bursts
+      # are what a request-response workload is made of.
+      #
+      # The request is what the scheduler and the HPA reason about, and it is
+      # what reserves capacity. Growth is handled by scaling out, not by a
+      # ceiling on each replica.
+      #
+      # Memory IS limited, because memory is incompressible: exceeding it must
+      # OOM-kill one pod rather than push the node into reclaim and degrade
+      # every pod sharing it.
       memory: 512Mi
 
   # 40s covers preStop (5s) + in-app drain (5s) + REQUEST_TIMEOUT_MS (10s) +
@@ -187,9 +216,18 @@ autoscaling:
 
 podDisruptionBudget:
   enabled: true
-  # Absolute, not a percentage: with the HPA able to reach 20+, "50%" would
-  # permit ten simultaneous evictions.
-  minAvailable: 2
+  # Null derives it as (replica floor - 1): permit exactly one voluntary
+  # eviction at a time, never fewer than one survivor.
+  #
+  # NOT a fixed 2. The floor differs per environment — staging runs
+  # minReplicas 2, dev runs a single replica — and a hardcoded 2 is correct for
+  # production while being a permanent drain deadlock for staging and an
+  # unsatisfiable budget in dev. Set it explicitly to override; the render
+  # fails loudly if the explicit value is not strictly below the floor.
+  #
+  # Absolute, never a percentage: with the HPA able to reach 40, "50%" would
+  # authorise twenty simultaneous evictions.
+  minAvailable: null
 
 networkPolicy:
   enabled: true

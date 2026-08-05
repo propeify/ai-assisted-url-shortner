@@ -15,6 +15,7 @@ import { ApiKeyHasher } from '../../backend/src/infrastructure/security/hashing.
 
 /** Every table the suite writes to, in dependency order. */
 const TABLES = [
+  'code_pool',
   'idempotency_keys',
   'audit_log',
   'click_dimensions',
@@ -38,12 +39,63 @@ export async function truncateAll(db: Database): Promise<void> {
 
 export async function insertOwner(db: Database, email?: string): Promise<string> {
   const id = randomUUID();
-  await db.query(
-    'test.insert_owner',
-    'INSERT INTO owners (id, email, name) VALUES ($1, $2, $3)',
-    [id, email ?? `owner-${id}@example.test`, 'Test Owner'],
-  );
+  await db.query('test.insert_owner', 'INSERT INTO owners (id, email, name) VALUES ($1, $2, $3)', [
+    id,
+    email ?? `owner-${id}@example.test`,
+    'Test Owner',
+  ]);
   return id;
+}
+
+export interface SeedLinkOptions {
+  readonly destination: string;
+  readonly shortCode: string;
+  readonly isCustomAlias?: boolean;
+  readonly redirectStatus?: 301 | 302 | 307 | 308;
+}
+
+/**
+ * Insert a link row directly, bypassing every application code path.
+ *
+ * This is what makes the backward-compatibility contract test meaningful. A
+ * link created through `POST /api/v1/links` is, by construction, a link the
+ * CURRENT code knows how to make -- so it cannot demonstrate that a row written
+ * by the PREVIOUS version still resolves. Writing the row with raw SQL is the
+ * only way to seed a genuine v1.0 artefact from a v1.1 process.
+ *
+ * @returns the new link's id.
+ */
+export async function insertLink(
+  db: Database,
+  ownerId: string,
+  options: SeedLinkOptions,
+): Promise<string> {
+  const id = randomUUID();
+
+  await db.query(
+    'test.insert_link',
+    `INSERT INTO links (id, short_code, destination_url, owner_id, redirect_status, is_custom_alias)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [
+      id,
+      options.shortCode,
+      options.destination,
+      ownerId,
+      options.redirectStatus ?? 302,
+      options.isCustomAlias ?? false,
+    ],
+  );
+
+  return id;
+}
+
+/** Seed unclaimed codes into the v1.1 pool without going through the worker. */
+export async function seedCodePool(db: Database, codes: readonly string[]): Promise<void> {
+  await db.query(
+    'test.seed_code_pool',
+    `INSERT INTO code_pool (code) SELECT unnest($1::TEXT[]) ON CONFLICT DO NOTHING`,
+    [[...codes]],
+  );
 }
 
 export interface SeededApiKey {

@@ -176,6 +176,32 @@ export class CodeGenerationExhaustedError extends DomainError {
   }
 }
 
+/**
+ * The pre-generated code pool has no unclaimed codes left.
+ *
+ * Categorised `unavailable`, not `internal`, and the distinction is the whole
+ * point: this is a PROVISIONING failure, not a defect. The refill job tops the
+ * pool up, so the identical request succeeds once it has run -- which is
+ * exactly what `retryable` means to a client.
+ *
+ * There is deliberately NO fallback to random generation. Falling back would
+ * make an empty pool invisible, which is how a capacity problem becomes an
+ * incident: the alert never fires, the pool never refills, and the first
+ * symptom is whatever breaks next. Failing loudly keeps the cost of an
+ * under-provisioned pool proportional to the mistake.
+ */
+export class CodePoolExhaustedError extends DomainError {
+  readonly code = 'CODE_POOL_EXHAUSTED';
+  readonly category = 'unavailable' as const;
+
+  constructor() {
+    super(
+      'The short-code pool is exhausted. No unclaimed codes remain; the refill ' +
+        'job must run before new links can be created.',
+    );
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 /* Authentication and authorization                                            */
 /* -------------------------------------------------------------------------- */

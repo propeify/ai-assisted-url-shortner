@@ -1,0 +1,181 @@
+name: CD
+
+# Deployment is gated on CI passing. Building and shipping an image for code
+# that has not passed its gates defeats the point of having them.
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        required: true
+        type: choice
+        options: [staging, production]
+
+concurrency:
+  # Never cancel an in-flight deploy: a half-applied rollout is worse than a
+  # queued one.
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write # OIDC for cloud auth -- no long-lived credentials in secrets
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE: ${{ github.repository }}
+
+jobs:
+  build-and-push:
+    name: Build and publish image
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=sha,format=long
+
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/backend.Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          # Provenance attestation so the deployed digest is traceable to this
+          # commit and workflow run.
+          provenance: true
+          sbom: true
+
+      - name: Scan published image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+  # ---------------------------------------------------------------------------
+  # Staging deploys automatically. The value of staging is that it is reached
+  # without a human deciding to reach it.
+  # ---------------------------------------------------------------------------
+  deploy-staging:
+    name: Deploy to staging
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: https://staging.example.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure cluster access
+        run: echo "Configure kubeconfig via OIDC for the target cluster"
+
+      - name: Run migrations
+        # Migrations run as a Job BEFORE the rollout, never as an initContainer
+        # on every pod. The migrator takes a PostgreSQL advisory lock, so
+        # concurrent runs are safe, but running N copies of a migration is
+        # still N times the chance of an incident.
+        run: |
+          helm upgrade --install url-shortener-migrate kubernetes/helm/url-shortener \
+            --set migrationJob.enabled=true --set api.enabled=false \
+            -f infrastructure/environments/staging/values.yaml \
+            --wait --timeout 5m
+
+      - name: Deploy
+        run: |
+          helm upgrade --install url-shortener kubernetes/helm/url-shortener \
+            -f infrastructure/environments/staging/values.yaml \
+            --set image.digest=${{ needs.build-and-push.outputs.digest }} \
+            --wait --timeout 10m --atomic
+
+      - name: Smoke test
+        # --atomic already rolls back on a failed rollout. This catches the
+        # case where pods are Ready but the service is functionally broken.
+        run: |
+          set -e
+          curl -fsS https://staging.example.com/live
+          curl -fsS https://staging.example.com/ready
+          STATUS=$(curl -fsS https://staging.example.com/health | jq -r .status)
+          echo "health: $STATUS"
+          [ "$STATUS" != "unhealthy" ]
+
+  # ---------------------------------------------------------------------------
+  # Production requires a human. The GitHub Environment protection rule is the
+  # gate -- it cannot be bypassed by editing this file in a pull request.
+  # ---------------------------------------------------------------------------
+  deploy-production:
+    name: Deploy to production
+    needs: [build-and-push, deploy-staging]
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://api.example.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run migrations
+        run: |
+          helm upgrade --install url-shortener-migrate kubernetes/helm/url-shortener \
+            --set migrationJob.enabled=true --set api.enabled=false \
+            -f infrastructure/environments/production/values.yaml \
+            --wait --timeout 10m
+
+      - name: Canary — 10% of replicas
+        # A canary is only useful if something watches it. The sleep is the
+        # observation window; the check below is the decision.
+        run: |
+          helm upgrade --install url-shortener kubernetes/helm/url-shortener \
+            -f infrastructure/environments/production/values.yaml \
+            --set image.digest=${{ needs.build-and-push.outputs.digest }} \
+            --set canary.enabled=true --set canary.weight=10 \
+            --wait --timeout 10m
+
+      - name: Observe canary
+        run: |
+          sleep 180
+          ERR=$(curl -fsS "$PROM/api/v1/query?query=sum(rate(redirect_total{result!=\"success\"}[3m]))/sum(rate(redirect_total[3m]))" | jq -r '.data.result[0].value[1] // "0"')
+          echo "canary redirect error rate: $ERR"
+          # SLO is 99.95%; anything above 0.0005 fails the canary.
+          awk -v e="$ERR" 'BEGIN { exit (e < 0.0005) ? 0 : 1 }'
+        env:
+          PROM: ${{ secrets.PROMETHEUS_URL }}
+
+      - name: Promote to 100%
+        run: |
+          helm upgrade --install url-shortener kubernetes/helm/url-shortener \
+            -f infrastructure/environments/production/values.yaml \
+            --set image.digest=${{ needs.build-and-push.outputs.digest }} \
+            --set canary.enabled=false \
+            --wait --timeout 15m --atomic
+
+      - name: Roll back on failure
+        if: failure()
+        # Rollback is a workflow step, not a runbook instruction, because
+        # during an incident nobody reads the runbook first.
+        run: |
+          helm rollback url-shortener --wait --timeout 10m
+          echo "Rolled back. Schema changes are NOT reverted -- migrations are"
+          echo "written to be backward compatible with the previous release."

@@ -10,7 +10,7 @@ spec:
   # Omitted entirely when the HPA is enabled. Leaving replicas set means every
   # `helm upgrade` resets the count to the chart's value and undoes whatever
   # the autoscaler had decided — a self-inflicted capacity drop mid-incident.
-  replicas: {{ .Values.api.replicaCount }}
+  replicas: {{ include "url-shortener.api.replicaCount" . }}
   {{- end }}
   revisionHistoryLimit: 5
   # Bounded so CD's `kubectl rollout status` fails rather than hangs; the
@@ -119,8 +119,14 @@ spec:
             {{- include "url-shortener.envFrom" . | nindent 12 }}
           env:
             {{- include "url-shortener.podEnv" . | nindent 12 }}
+          # No CPU limit is set anywhere in this path, deliberately. CFS quota
+          # enforcement stalls a single-threaded event loop for the remainder
+          # of the 100ms period, which shows up directly in the p99 the Tier 0
+          # redirect budget is measured against. Memory IS limited, because
+          # memory is incompressible and an unbounded leak takes the node down
+          # with it rather than just the pod.
           resources:
-            {{- toYaml .Values.api.resources | nindent 12 }}
+            {{- include "url-shortener.api.resources" . | nindent 12 }}
           # /live only. A liveness probe that checks dependencies converts a
           # database blip into the kubelet killing every healthy replica.
           livenessProbe:

@@ -95,6 +95,30 @@ function main(): void {
     },
   ];
 
+  /* --- Code pool backfill (v1.1) ------------------------------------------ *
+   * Registered ONLY when CODE_STRATEGY=pool. `ctx.codePool` is null otherwise,
+   * and on a v1.0 database the `code_pool` table may not exist at all -- a job
+   * that ran unconditionally would log an error every minute on every
+   * deployment that has not migrated, which is how real alerts get ignored.
+   *
+   * Idempotent (ON CONFLICT DO NOTHING), resumable (a crashed pass leaves the
+   * codes it inserted behind and the next pass tops up the remainder), and
+   * bounded (BATCH_LIMIT per pass, so a 100k low-water mark converges over
+   * many short transactions instead of one long one holding a lock against
+   * the table the creation path claims from).
+   *
+   * The one-minute interval is a deliberate over-provision: the job is a no-op
+   * above the low-water mark, costing a single indexed COUNT, and the pool
+   * running dry is a 503 on the creation path. Cheap insurance. */
+  const { codePool } = ctx;
+  if (codePool !== null) {
+    jobs.push({
+      name: 'refill_code_pool',
+      intervalMs: 60 * 1000,
+      run: () => codePool.refill(env.CODE_POOL_LOW_WATER_MARK, BATCH_LIMIT),
+    });
+  }
+
   const timers: NodeJS.Timeout[] = [];
   /* Guards against overlap: a pass that outruns its interval must not start a
      second copy of itself and double the load on an already-slow database. */

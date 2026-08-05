@@ -1,0 +1,1026 @@
+{
+  "info": {
+    "name": "AI-Assisted URL Shortener",
+    "description": "Generated from openapi/openapi.yaml. Errors are RFC 9457 problem documents; branch on `code`, never on `detail`.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "apikey",
+    "apikey": [
+      {
+        "key": "key",
+        "value": "X-API-Key"
+      },
+      {
+        "key": "value",
+        "value": "{{apiKey}}"
+      },
+      {
+        "key": "in",
+        "value": "header"
+      }
+    ]
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:3000"
+    },
+    {
+      "key": "apiKey",
+      "value": ""
+    },
+    {
+      "key": "linkId",
+      "value": ""
+    },
+    {
+      "key": "shortCode",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "Links",
+      "item": [
+        {
+          "name": "Create link",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/links",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "links"
+              ]
+            },
+            "description": "Requires links:write. Destination is immutable once created.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"url\": \"https://example.com/a-very-long-path\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('201 Created', () => pm.response.to.have.status(201));",
+                  "const b = pm.response.json();",
+                  "pm.test('returns a resolvable short URL', () => pm.expect(b.shortUrl).to.include(b.shortCode));",
+                  "pm.collectionVariables.set('linkId', b.id);",
+                  "pm.collectionVariables.set('shortCode', b.shortCode);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Create with custom alias",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/links",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "links"
+              ]
+            },
+            "description": "Alias is stored case-sensitively but unique case-insensitively, so 'PayPal' cannot be squatted once 'paypal' exists.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"url\": \"https://example.com/campaign\",\n  \"alias\": \"summer-sale\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('201 or 409 if already taken', () => pm.expect([201,409]).to.include(pm.response.code));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "List links",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/links?limit=20",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "links"
+              ],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "20"
+                }
+              ]
+            },
+            "description": "Keyset pagination. Pass nextCursor as `cursor`; do not construct one."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('page has items and a cursor field', () => {",
+                  "  const b = pm.response.json();",
+                  "  pm.expect(b.items).to.be.an('array');",
+                  "  pm.expect(b).to.have.property('nextCursor');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get link",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/links/{{linkId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "links",
+                "{{linkId}}"
+              ]
+            },
+            "description": "A link owned by another tenant returns 404, not 403 \u2014 403 would confirm the id exists."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get analytics",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/links/{{linkId}}/analytics?granularity=day",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "links",
+                "{{linkId}}",
+                "analytics"
+              ],
+              "query": [
+                {
+                  "key": "granularity",
+                  "value": "day"
+                }
+              ]
+            },
+            "description": "Served from rollups, which lag live traffic by up to 60s. uniqueVisitors is a lower-bound approximation."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('separates human from total clicks', () => {",
+                  "  const b = pm.response.json();",
+                  "  pm.expect(b.humanClicks).to.be.at.most(b.totalClicks);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Delete link",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/links/{{linkId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "links",
+                "{{linkId}}"
+              ]
+            },
+            "description": "Soft delete. The code then returns 410, never 404. This is the abuse takedown path."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('204 No Content', () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Redirect (public)",
+      "item": [
+        {
+          "name": "Resolve short code",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/{{shortCode}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "{{shortCode}}"
+              ]
+            },
+            "description": "Unauthenticated. Disable redirect-following in Postman settings to observe the 302.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('302 with Location', () => {",
+                  "  pm.expect(pm.response.code).to.eql(302);",
+                  "  pm.expect(pm.response.headers.get('Location')).to.be.a('string');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unknown code -> 404",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/zzzzzzz",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "zzzzzzz"
+              ]
+            },
+            "description": "Never existed.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('404', () => pm.response.to.have.status(404));",
+                  "const p = pm.response.json();",
+                  "pm.test('is an RFC 9457 problem document', () => {",
+                  "  pm.expect(p).to.have.all.keys('type','title','status','detail','instance','code');",
+                  "  pm.expect(p.status).to.eql(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Security (negative cases)",
+      "description": "Each request here is a real attack. A 2xx from any of them is a vulnerability.",
+      "item": [
+        {
+          "name": "SSRF - cloud metadata",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/links",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "links"
+              ]
+            },
+            "description": "The canonical SSRF pivot: reaching this from a trusted network yields IAM credentials.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"url\": \"http://169.254.169.254/latest/meta-data/\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('422 rejected at ingress', () => pm.response.to.have.status(422));",
+                  "pm.test('rejection reason is reported', () => {",
+                  "  const p = pm.response.json();",
+                  "  pm.expect(p.code).to.eql('UNSAFE_URL');",
+                  "  pm.expect(p.errors).to.have.property('reason');",
+                  "});",
+                  "const p = pm.response.json();",
+                  "pm.test('is an RFC 9457 problem document', () => {",
+                  "  pm.expect(p).to.have.all.keys('type','title','status','detail','instance','code');",
+                  "  pm.expect(p.status).to.eql(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "SSRF - loopback",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/links",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "links"
+              ]
+            },
+            "description": "Would let a shortened link reach internal services.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"url\": \"http://127.0.0.1:5432/\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('422 rejected at ingress', () => pm.response.to.have.status(422));",
+                  "pm.test('rejection reason is reported', () => {",
+                  "  const p = pm.response.json();",
+                  "  pm.expect(p.code).to.eql('UNSAFE_URL');",
+                  "  pm.expect(p.errors).to.have.property('reason');",
+                  "});",
+                  "const p = pm.response.json();",
+                  "pm.test('is an RFC 9457 problem document', () => {",
+                  "  pm.expect(p).to.have.all.keys('type','title','status','detail','instance','code');",
+                  "  pm.expect(p.status).to.eql(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "SSRF - RFC1918",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/links",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "links"
+              ]
+            },
+            "description": "Private network.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"url\": \"http://10.0.0.1/admin\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('422 rejected at ingress', () => pm.response.to.have.status(422));",
+                  "pm.test('rejection reason is reported', () => {",
+                  "  const p = pm.response.json();",
+                  "  pm.expect(p.code).to.eql('UNSAFE_URL');",
+                  "  pm.expect(p.errors).to.have.property('reason');",
+                  "});",
+                  "const p = pm.response.json();",
+                  "pm.test('is an RFC 9457 problem document', () => {",
+                  "  pm.expect(p).to.have.all.keys('type','title','status','detail','instance','code');",
+                  "  pm.expect(p.status).to.eql(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "XSS - javascript scheme",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/links",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "links"
+              ]
+            },
+            "description": "Executes in the victim's origin when the redirect is followed.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"url\": \"javascript:alert(document.cookie)\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('422 rejected at ingress', () => pm.response.to.have.status(422));",
+                  "pm.test('rejection reason is reported', () => {",
+                  "  const p = pm.response.json();",
+                  "  pm.expect(p.code).to.eql('UNSAFE_URL');",
+                  "  pm.expect(p.errors).to.have.property('reason');",
+                  "});",
+                  "const p = pm.response.json();",
+                  "pm.test('is an RFC 9457 problem document', () => {",
+                  "  pm.expect(p).to.have.all.keys('type','title','status','detail','instance','code');",
+                  "  pm.expect(p.status).to.eql(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "XSS - data URI",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/links",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "links"
+              ]
+            },
+            "description": "Same class as above.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"url\": \"data:text/html,<script>alert(1)</script>\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('422 rejected at ingress', () => pm.response.to.have.status(422));",
+                  "pm.test('rejection reason is reported', () => {",
+                  "  const p = pm.response.json();",
+                  "  pm.expect(p.code).to.eql('UNSAFE_URL');",
+                  "  pm.expect(p.errors).to.have.property('reason');",
+                  "});",
+                  "const p = pm.response.json();",
+                  "pm.test('is an RFC 9457 problem document', () => {",
+                  "  pm.expect(p).to.have.all.keys('type','title','status','detail','instance','code');",
+                  "  pm.expect(p.status).to.eql(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "file scheme",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/links",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "links"
+              ]
+            },
+            "description": "Local file disclosure.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"url\": \"file:///etc/passwd\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('422 rejected at ingress', () => pm.response.to.have.status(422));",
+                  "pm.test('rejection reason is reported', () => {",
+                  "  const p = pm.response.json();",
+                  "  pm.expect(p.code).to.eql('UNSAFE_URL');",
+                  "  pm.expect(p.errors).to.have.property('reason');",
+                  "});",
+                  "const p = pm.response.json();",
+                  "pm.test('is an RFC 9457 problem document', () => {",
+                  "  pm.expect(p).to.have.all.keys('type','title','status','detail','instance','code');",
+                  "  pm.expect(p.status).to.eql(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Embedded credentials",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/links",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "links"
+              ]
+            },
+            "description": "Some clients render the text before @ as the host \u2014 convincing phishing.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"url\": \"https://paypal.com@evil.example/\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('422 rejected at ingress', () => pm.response.to.have.status(422));",
+                  "pm.test('rejection reason is reported', () => {",
+                  "  const p = pm.response.json();",
+                  "  pm.expect(p.code).to.eql('UNSAFE_URL');",
+                  "  pm.expect(p.errors).to.have.property('reason');",
+                  "});",
+                  "const p = pm.response.json();",
+                  "pm.test('is an RFC 9457 problem document', () => {",
+                  "  pm.expect(p).to.have.all.keys('type','title','status','detail','instance','code');",
+                  "  pm.expect(p.status).to.eql(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reserved alias",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/links",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "links"
+              ]
+            },
+            "description": "Would shadow the service's own route.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"url\": \"https://example.com\",\n  \"alias\": \"health\"\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('409', () => pm.response.to.have.status(409));",
+                  "const p = pm.response.json();",
+                  "pm.test('is an RFC 9457 problem document', () => {",
+                  "  pm.expect(p).to.have.all.keys('type','title','status','detail','instance','code');",
+                  "  pm.expect(p.status).to.eql(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "No API key",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/links",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "links"
+              ]
+            },
+            "description": "All authentication failures must be indistinguishable \u2014 differentiating them tells an attacker which guess was a real key.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"url\": \"https://example.com\"\n}"
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('401', () => pm.response.to.have.status(401));",
+                  "pm.test('gives no oracle', () => pm.expect(pm.response.json().code).to.eql('UNAUTHENTICATED'));",
+                  "const p = pm.response.json();",
+                  "pm.test('is an RFC 9457 problem document', () => {",
+                  "  pm.expect(p).to.have.all.keys('type','title','status','detail','instance','code');",
+                  "  pm.expect(p.status).to.eql(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Malformed API key",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "X-API-Key",
+                "value": "nonsense"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/links",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "links"
+              ]
+            },
+            "description": "All authentication failures must be indistinguishable \u2014 differentiating them tells an attacker which guess was a real key.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"url\": \"https://example.com\"\n}"
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('401', () => pm.response.to.have.status(401));",
+                  "pm.test('gives no oracle', () => pm.expect(pm.response.json().code).to.eql('UNAUTHENTICATED'));",
+                  "const p = pm.response.json();",
+                  "pm.test('is an RFC 9457 problem document', () => {",
+                  "  pm.expect(p).to.have.all.keys('type','title','status','detail','instance','code');",
+                  "  pm.expect(p.status).to.eql(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unknown but well-formed key",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "X-API-Key",
+                "value": "usk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/links",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "links"
+              ]
+            },
+            "description": "All authentication failures must be indistinguishable \u2014 differentiating them tells an attacker which guess was a real key.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"url\": \"https://example.com\"\n}"
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('401', () => pm.response.to.have.status(401));",
+                  "pm.test('gives no oracle', () => pm.expect(pm.response.json().code).to.eql('UNAUTHENTICATED'));",
+                  "const p = pm.response.json();",
+                  "pm.test('is an RFC 9457 problem document', () => {",
+                  "  pm.expect(p).to.have.all.keys('type','title','status','detail','instance','code');",
+                  "  pm.expect(p.status).to.eql(pm.response.code);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Operations",
+      "item": [
+        {
+          "name": "Liveness",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/live",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "live"
+              ]
+            },
+            "description": "Never checks a dependency \u2014 if it did, a DB blip would make the orchestrator kill healthy replicas.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Readiness",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/ready",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "ready"
+              ]
+            },
+            "description": "Checks PostgreSQL only. Redis being down must NOT make a replica unready.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 or 503', () => pm.expect([200,503]).to.include(pm.response.code));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Health",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "health"
+              ]
+            },
+            "description": "Reports 'degraded' with HTTP 200 when Redis is down but Postgres is up \u2014 the service IS serving.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 when database is up', () => pm.response.to.have.status(200));",
+                  "pm.test('reports per-dependency status', () => pm.expect(pm.response.json().checks).to.have.property('redis'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Metrics",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/metrics",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "metrics"
+              ]
+            },
+            "description": "Prometheus exposition. No metric is labelled with a link id or API key \u2014 those are unbounded label sets.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

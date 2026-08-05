@@ -38,16 +38,20 @@ terraform {
   # the recovery path for a corrupted or truncated state file — the one failure
   # mode from which there is otherwise no way back.
   #
-  # Partial configuration: the key differs per environment and is supplied at
+  # Partial configuration: `key` differs per environment and is supplied at
   # init time, so one root module serves dev/staging/production without the
   # copy-paste divergence that separate root modules invariably develop.
   #
-  #   terraform init \
-  #     -backend-config=../infrastructure/environments/production/backend.hcl
+  # `key` is deliberately ABSENT here rather than carrying a placeholder. A
+  # placeholder is a value that works: the first `terraform init` without a
+  # -backend-config would succeed and quietly point three environments at one
+  # state file. Omitting it makes that init fail and say so.
+  #
+  #   terraform init -backend-config=backend.hcl        # see backend.hcl.example
+  #   terraform init -backend=false                     # validation only, no state
   # ---------------------------------------------------------------------------
   backend "s3" {
     bucket         = "url-shortener-tfstate"
-    key            = "PLACEHOLDER_SET_VIA_BACKEND_CONFIG/terraform.tfstate"
     region         = "eu-west-1"
     dynamodb_table = "url-shortener-tflock"
     # State contains the RDS master password and every secret value in plain
@@ -63,7 +67,10 @@ provider "aws" {
   # incident scoping do not depend on remembering to tag each resource.
   default_tags {
     tags = {
-      Project     = "url-shortener"
+      # var.project_name rather than a literal: a hardcoded value here diverges
+      # from the resource name prefix the moment anyone forks or renames, and
+      # cost allocation then splits across two tag values with no error.
+      Project     = var.project_name
       Environment = var.environment
       ManagedBy   = "terraform"
       Repository  = "ai-assisted-url-shortener"

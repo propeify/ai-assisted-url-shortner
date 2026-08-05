@@ -147,6 +147,27 @@ const envSchema = z.object({
   CUSTOM_ALIAS_MAX_LENGTH: intFromString(1, 128).default('32'),
   RESERVED_CODES: csvList.default('api,health,admin'),
 
+  /* --- Short-code allocation strategy (v1.1 migration) --- */
+  /**
+   * `random` is v1.0: generate and retry on unique-constraint conflict.
+   * `pool` is v1.1: claim a pre-generated code atomically.
+   *
+   * The default is `random` ON PURPOSE. A flag whose default changes the
+   * behaviour of every existing deployment the moment the image is rolled is
+   * not a feature flag, it is an unannounced migration. Defaulting to the
+   * incumbent means deploying v1.1 changes nothing until someone decides it
+   * should, and the rollback is this value rather than a redeploy.
+   */
+  CODE_STRATEGY: z.enum(['random', 'pool']).default('random'),
+  /* 8, not 7. The pool is provisioned rather than probabilistic, so the extra
+     character costs nothing at creation time and buys 62x the capacity. Inside
+     the documented 4-32 code range, so `ShortCode.parse` and every client
+     regex built against the documented range keep working. */
+  CODE_POOL_LENGTH: intFromString(4, 32).default('8'),
+  /* Refill threshold. The pool is topped up while unclaimed codes fall below
+     this; `code_pool_available` crossing it is the alert. */
+  CODE_POOL_LOW_WATER_MARK: intFromString(0, 1_000_000_000).default('100000'),
+
   /* --- Redirect --- */
   DEFAULT_REDIRECT_STATUS: z
     .string()

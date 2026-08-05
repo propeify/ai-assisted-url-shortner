@@ -356,11 +356,12 @@ describe('operational endpoints', () => {
   it('reports degraded with 200 while Redis is unavailable', async () => {
     const response = await harness.app.inject({ method: 'GET', url: '/health' });
     expect(response.statusCode).toBe(200);
-    expect(response.json<{ status: string; checks: { database: string; redis: string } }>())
-      .toMatchObject({
-        status: 'degraded',
-        checks: { database: 'up', redis: 'down' },
-      });
+    expect(
+      response.json<{ status: string; checks: { database: string; redis: string } }>(),
+    ).toMatchObject({
+      status: 'degraded',
+      checks: { database: 'up', redis: 'down' },
+    });
   });
 
   /**

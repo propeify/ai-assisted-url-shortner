@@ -259,9 +259,7 @@ describe('pruneRawEvents', () => {
    */
   it('deletes no more rows than the limit allows', async () => {
     const old = new Date('2026-01-01T00:00:00.000Z');
-    await analytics.insertEvents(
-      Array.from({ length: 5 }, () => clickEvent({ occurredAt: old })),
-    );
+    await analytics.insertEvents(Array.from({ length: 5 }, () => clickEvent({ occurredAt: old })));
 
     const cutoff = new Date('2026-02-01T00:00:00.000Z');
 

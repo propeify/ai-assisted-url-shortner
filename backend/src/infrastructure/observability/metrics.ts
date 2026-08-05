@@ -71,6 +71,25 @@ export class Metrics {
   readonly codeGenerationRetries: Counter;
   readonly codeGenerationExhausted: Counter;
 
+  /**
+   * Answers: how long until the code pool runs dry?
+   *
+   * The v1.1 replacement for watching the retry rate. Where `random` degrades
+   * probabilistically and gives no warning until it is already failing, the
+   * pool degrades linearly and visibly -- this gauge crossing the low-water
+   * mark is the alert, and the refill job is the remedy.
+   */
+  readonly codePoolAvailable: Gauge;
+
+  /**
+   * Answers: is allocation succeeding, and if not, is the pool empty?
+   *
+   * Labelled `success|exhausted` only. Two enumerable values, no per-link or
+   * per-key dimension -- the cardinality rule at the top of this file is not
+   * relaxed for the migration.
+   */
+  readonly codePoolClaims: Counter<'result'>;
+
   /* --- Security --------------------------------------------------------- */
 
   /**
@@ -182,6 +201,19 @@ export class Metrics {
     this.codeGenerationExhausted = new Counter({
       name: 'code_generation_exhausted_total',
       help: 'Creations that failed after exhausting the retry budget',
+      registers,
+    });
+
+    this.codePoolAvailable = new Gauge({
+      name: 'code_pool_available',
+      help: 'Unclaimed short codes remaining in the pre-generated pool',
+      registers,
+    });
+
+    this.codePoolClaims = new Counter({
+      name: 'code_pool_claims_total',
+      help: 'Short-code pool claim attempts by result',
+      labelNames: ['result'] as const,
       registers,
     });
 

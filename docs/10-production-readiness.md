@@ -136,7 +136,7 @@ to the product and managed operationally; local-cache invalidation lag up to
 ## 7. Verdict
 
 The **application** is production-quality: it compiles under strict settings,
-passes 222 tests, has zero dependency advisories, enforces its security
+passes 303 tests, has zero dependency advisories, enforces its security
 controls in practice, and sustained 6.6× its throughput target while a
 dependency was down.
 

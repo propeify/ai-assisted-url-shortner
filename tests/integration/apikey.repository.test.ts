@@ -188,7 +188,7 @@ describe('touchLastUsed', () => {
 });
 
 describe('listByOwner', () => {
-  it('returns only the owner\'s keys and never a hash', async () => {
+  it("returns only the owner's keys and never a hash", async () => {
     const mine = await insertApiKey(db, ownerId);
     await insertApiKey(db, otherOwnerId);
 

@@ -98,6 +98,39 @@ export class ShortCodeGenerator {
    * ------------------------------------------------------------------------ */
 
   /**
+   * The keyspace that ACTUALLY constrains collisions.
+   *
+   * SECOND CORRECTION -- found by a backward-compatibility test, after the
+   * birthday-bound correction above had already been made.
+   *
+   * Uniqueness is enforced on `lower(short_code)` (see migration 001), which
+   * exists to stop `PayPal` being squatted once `paypal` is taken. That means
+   * two generated codes differing only in case are the SAME code. Generating
+   * from a 62-character alphabet therefore does not buy a 62^7 keyspace: the
+   * codes collapse onto 36 distinct symbols, and the effective keyspace is
+   *
+   *     36^7 = 78,364,164,096   -- 45x SMALLER than the 62^7 claimed above.
+   *
+   * Consequences at the 100M design corpus:
+   *     per-attempt collision   1.28e-3   (not 2.84e-5)
+   *     5-retry exhaustion      3.4e-15   (still negligible)
+   *     birthday threshold      ~330,000 links (not ~2.2M)
+   *
+   * The design still holds -- retry absorbs it comfortably -- but the entropy
+   * being advertised is not the entropy being delivered.
+   *
+   * FIX NOT YET APPLIED: SHORT_CODE_ALPHABET should be reduced to the 36
+   * lowercase-alphanumeric characters so that generated entropy matches
+   * enforced uniqueness. Changing it is safe for existing links (resolution is
+   * already case-insensitive) but is a v1.2 change, not a hotfix, because it
+   * alters the code-generation contract. Tracked as a known limitation.
+   */
+  get effectiveKeyspaceSize(): number {
+    const distinct = new Set(this.alphabet.toLowerCase()).size;
+    return Math.pow(distinct, this.length);
+  }
+
+  /**
    * Fraction of the keyspace consumed by `n` links.
    *
    * This IS the probability that a single `generate()` call produces a code
@@ -105,7 +138,9 @@ export class ShortCodeGenerator {
    * number: it determines the retry rate on the creation path.
    */
   occupancyRatio(n: number): number {
-    return n / this.keyspaceSize;
+    /* Effective, not nominal. Using `keyspaceSize` here understated the retry
+       rate by 45x. */
+    return n / this.effectiveKeyspaceSize;
   }
 
   /**
@@ -131,7 +166,7 @@ export class ShortCodeGenerator {
    */
   collisionProbability(n: number): number {
     if (n < 2) return 0;
-    return 1 - Math.exp((-n * (n - 1)) / (2 * this.keyspaceSize));
+    return 1 - Math.exp((-n * (n - 1)) / (2 * this.effectiveKeyspaceSize));
   }
 
   /**
@@ -139,6 +174,7 @@ export class ShortCodeGenerator {
    * not -- approximately sqrt(N * 2 * ln 2).
    */
   get birthdayThreshold(): number {
-    return Math.sqrt(this.keyspaceSize * 2 * Math.LN2);
+    /* Effective keyspace, for the same reason as occupancyRatio. */
+    return Math.sqrt(this.effectiveKeyspaceSize * 2 * Math.LN2);
   }
 }

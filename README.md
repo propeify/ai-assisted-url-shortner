@@ -12,7 +12,7 @@ Engineering** assessment.
 **Status:** All 17 phases complete. Backend, frontend, containers, CI/CD,
 infrastructure and documentation are in place.
 
-Verified on a running system: **222 tests passing**, **0 dependency
+Verified on a running system: **303 tests passing** (222 unit + 81 integration/e2e), **0 dependency
 vulnerabilities**, strict typecheck and type-aware lint clean, and a measured
 **13,263 rps at p99 8.93 ms on the redirect path while Redis was down**.
 

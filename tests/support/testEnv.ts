@@ -18,10 +18,7 @@ import { parseEnv, type Env } from '../../backend/src/config/env.js';
 const TEST_PEPPER = 'a'.repeat(64);
 const TEST_VISITOR_SECRET = 'b'.repeat(64);
 
-export function buildTestEnv(
-  databaseUrl: string,
-  overrides: Record<string, string> = {},
-): Env {
+export function buildTestEnv(databaseUrl: string, overrides: Record<string, string> = {}): Env {
   return parseEnv({
     NODE_ENV: 'test',
     /* Silent by default: a failing assertion should be the only thing on the
@@ -45,8 +42,7 @@ export function buildTestEnv(
     REDIS_COMMAND_TIMEOUT_MS: '100',
     REDIS_BREAKER_FAILURE_THRESHOLD: '1',
 
-    SHORT_CODE_ALPHABET:
-      '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ',
+    SHORT_CODE_ALPHABET: '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ',
     RESERVED_CODES: 'api,health,healthz,ready,live,metrics,docs,admin',
 
     API_KEY_HASH_PEPPER: TEST_PEPPER,

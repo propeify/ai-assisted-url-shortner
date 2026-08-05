@@ -26,6 +26,10 @@
 #   not by preference.
 # =============================================================================
 
+data "aws_caller_identity" "current" {}
+
+data "aws_partition" "current" {}
+
 data "aws_availability_zones" "available" {
   state = "available"
 
@@ -59,6 +63,12 @@ locals {
   data_subnet_cidrs    = [for i in range(var.availability_zone_count) : cidrsubnet(var.vpc_cidr, 4, i + (2 * var.availability_zone_count))]
 
   is_production = var.environment == "production"
+
+  # Must match secrets.externalSecrets.remoteSecretName in the Helm values
+  # (kubernetes/helm/url-shortener/values*.yaml). The two sides are a contract:
+  # a mismatch produces an ExternalSecret that never syncs and pods that
+  # CrashLoopBackOff on a config-validation error naming neither.
+  app_secret_name = "${var.project_name}/${var.environment}/app"
 
   tags = {
     Project     = var.project_name
@@ -106,8 +116,49 @@ module "vpc" {
 # ours: revoking it is a usable break-glass control, and its use is auditable
 # in CloudTrail per-caller.
 # -----------------------------------------------------------------------------
+data "aws_iam_policy_document" "kms" {
+  # Without this statement the key is unmanageable: IAM policies alone cannot
+  # grant access to a KMS key, so a key whose policy omits the account root can
+  # only be recovered through AWS Support.
+  statement {
+    sid    = "DelegateToAccountIAM"
+    effect = "Allow"
+
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:root"]
+    }
+
+    actions   = ["kms:*"]
+    resources = ["*"]
+  }
+
+  # CloudWatch publishes alarm notifications to SNS under its own service
+  # principal, not under the caller's identity. With the default key policy the
+  # topic is created, the alarms are created, the apply succeeds — and every
+  # alarm notification fails with KMSAccessDenied, silently, forever. The first
+  # symptom is an outage nobody was paged for.
+  statement {
+    sid    = "AllowCloudWatchAlarmsToPublishToEncryptedTopic"
+    effect = "Allow"
+
+    principals {
+      type        = "Service"
+      identifiers = ["cloudwatch.amazonaws.com"]
+    }
+
+    actions = [
+      "kms:Decrypt",
+      "kms:GenerateDataKey*",
+    ]
+    resources = ["*"]
+  }
+}
+
 resource "aws_kms_key" "main" {
   description = "${local.name} — RDS, ElastiCache, Secrets Manager, EKS secrets envelope"
+
+  policy = data.aws_iam_policy_document.kms.json
 
   # Rotation is free and removes the "when did we last rotate" question
   # entirely. Old ciphertext stays decryptable, so it is non-breaking.
@@ -133,7 +184,7 @@ module "secrets" {
   source = "./modules/secrets"
 
   name        = local.name
-  environment = var.environment
+  secret_name = local.app_secret_name
   kms_key_arn = aws_kms_key.main.arn
 
   # Generated here, never typed by a human and never committed. The value
@@ -148,13 +199,22 @@ module "secrets" {
     "VISITOR_HASH_SECRET",
   ]
 
+  # Bumping this is the ONLY way to regenerate the values above. Rotation is
+  # therefore never a side effect of an unrelated apply.
+  rotation_version = var.secret_rotation_version
+
+  # Non-zero in production so a mistaken destroy is recoverable; 0 elsewhere
+  # because a secret pending deletion still owns its name, and a scratch
+  # environment that cannot be re-created for seven days is unusable.
+  recovery_window_in_days = local.is_production ? 30 : 0
+
   # The namespace/service-account pair permitted to assume the read role.
-  # Scoped this tightly because a role readable from any pod in the cluster is
+  # Scoped this tightly because a role assumable from any pod in the cluster is
   # equivalent to no scoping at all.
   eks_oidc_provider_arn = module.eks.oidc_provider_arn
   eks_oidc_provider_url = module.eks.oidc_provider_url
   service_account_refs = [
-    "system:serviceaccount:external-secrets:external-secrets",
+    "system:serviceaccount:${var.external_secrets_namespace}:external-secrets",
   ]
 
   tags = local.tags
@@ -183,6 +243,15 @@ module "rds" {
   backup_retention_period = var.db_backup_retention_days
   deletion_protection     = local.is_production ? true : var.db_deletion_protection
 
+  # A final snapshot is skipped only where losing the data outright is the
+  # intended outcome. Production is forced regardless of what a tfvars file
+  # says: a typo there would otherwise make `terraform destroy` unrecoverable.
+  skip_final_snapshot = local.is_production ? false : var.db_skip_final_snapshot
+
+  # Alarm below the instance class's max_connections, leaving room for the
+  # migration job and one break-glass session.
+  connection_alarm_threshold = var.db_connection_alarm_threshold
+
   database_name   = "urlshortener"
   master_username = "urlshortener"
   master_password = module.secrets.db_password
@@ -205,10 +274,14 @@ module "elasticache" {
 
   allowed_security_group_ids = [module.eks.node_security_group_id]
 
-  engine_version     = var.redis_version
-  node_type          = var.redis_node_type
-  replica_count      = var.redis_replica_count
+  engine_version = var.redis_version
+  node_type      = var.redis_node_type
+  replica_count  = var.redis_replicas
+  # Reconciled inside the module: failover is forced off when replica_count is
+  # 0, because there is nothing to promote and the API rejects the combination.
   automatic_failover = var.redis_automatic_failover
+
+  auth_token_version = var.secret_rotation_version
 
   kms_key_arn   = aws_kms_key.main.arn
   sns_topic_arn = aws_sns_topic.alarms.arn
@@ -231,6 +304,7 @@ module "eks" {
   subnet_ids = module.vpc.private_subnet_ids
 
   instance_types = var.node_instance_types
+  capacity_type  = var.node_capacity_type
   min_size       = var.node_group_min_size
   max_size       = var.node_group_max_size
   desired_size   = var.node_group_desired_size
@@ -250,6 +324,13 @@ module "eks" {
 #
 # Written into Secrets Manager rather than passed through Helm values, so that
 # no credential ever appears in a values file, a CI log, or `helm get values`.
+#
+# Deliberately NOT `ignore_changes = [secret_string]`. Ignoring it would freeze
+# the secret at its first-ever value, so an RDS endpoint change (an instance
+# replacement, a restore under the RTO procedure) would leave every pod dialling
+# a host that no longer exists — with Terraform reporting no drift. Rotation is
+# handled instead by var.secret_rotation_version, which regenerates the
+# generated values on purpose and leaves the derived URLs correct.
 # -----------------------------------------------------------------------------
 resource "aws_secretsmanager_secret_version" "app" {
   secret_id = module.secrets.application_secret_id
@@ -278,13 +359,6 @@ resource "aws_secretsmanager_secret_version" "app" {
 
     SHORTENER_BASE_URL = var.shortener_base_url
   })
-
-  lifecycle {
-    # The pepper and visitor secret are rotated out of band by an operator; a
-    # subsequent `terraform apply` must not quietly write the original values
-    # back and invalidate every API key issued since.
-    ignore_changes = [secret_string]
-  }
 }
 
 # -----------------------------------------------------------------------------

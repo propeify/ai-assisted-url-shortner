@@ -101,6 +101,14 @@ describe('ShortCodeGenerator', () => {
       expect(generator.keyspaceSize).toBeGreaterThan(3.5e12);
     });
 
+    it('reports an EFFECTIVE keyspace 45x smaller, because uniqueness is case-insensitive', () => {
+      /* The flaw a backward-compatibility test exposed: generating from 62
+         characters buys nothing when `lower(short_code)` is the unique index.
+         The advertised entropy is not the delivered entropy. */
+      expect(generator.effectiveKeyspaceSize).toBe(Math.pow(36, 7));
+      expect(generator.keyspaceSize / generator.effectiveKeyspaceSize).toBeCloseTo(45, 0);
+    });
+
     it('confirms collisions are CERTAIN at the design corpus size', () => {
       /* This test documents a correction to the original capacity reasoning.
          The intuitive argument -- "0.003% occupancy, so collisions are
@@ -113,9 +121,11 @@ describe('ShortCodeGenerator', () => {
       expect(generator.collisionProbability(CORPUS)).toBeCloseTo(1, 6);
     });
 
-    it('places the birthday threshold around 1.9M links', () => {
-      expect(generator.birthdayThreshold).toBeGreaterThan(2.0e6);
-      expect(generator.birthdayThreshold).toBeLessThan(2.4e6);
+    it('places the birthday threshold around 330k links', () => {
+      /* Uses the EFFECTIVE (case-insensitive) keyspace of 36^7, not the
+         nominal 62^7 -- see effectiveKeyspaceSize. */
+      expect(generator.birthdayThreshold).toBeGreaterThan(3.0e5);
+      expect(generator.birthdayThreshold).toBeLessThan(3.6e5);
       /* Two orders of magnitude below the design corpus -- which is exactly
          why the aggregate figure is the wrong one to design against. */
       expect(generator.birthdayThreshold).toBeLessThan(CORPUS / 10);
@@ -124,14 +134,14 @@ describe('ShortCodeGenerator', () => {
     it('keeps a SINGLE generation attempt very unlikely to collide', () => {
       /* This is the number that actually governs the creation path: it is the
          per-attempt retry probability. */
-      expect(generator.occupancyRatio(CORPUS)).toBeLessThan(1e-4);
-      expect(generator.occupancyRatio(CORPUS)).toBeCloseTo(2.84e-5, 7);
+      expect(generator.occupancyRatio(CORPUS)).toBeLessThan(1e-2);
+      expect(generator.occupancyRatio(CORPUS)).toBeCloseTo(1.276e-3, 5);
     });
 
     it('makes exhausting the retry budget effectively impossible', () => {
       /* With SHORT_CODE_MAX_RETRIES=5, a hard failure requires five
          consecutive collisions. */
-      expect(generator.exhaustionProbability(CORPUS, 5)).toBeLessThan(1e-20);
+      expect(generator.exhaustionProbability(CORPUS, 5)).toBeLessThan(1e-13);
     });
 
     it('returns zero collision probability below two codes', () => {

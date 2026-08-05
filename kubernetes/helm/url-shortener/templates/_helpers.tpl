@@ -36,6 +36,9 @@ helm.sh/chart: {{ include "url-shortener.chart" . }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 app.kubernetes.io/part-of: url-shortener
+{{- with .Values.environment }}
+url-shortener.dev/environment: {{ . | quote }}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -55,6 +58,64 @@ app.kubernetes.io/component: api
 {{- define "url-shortener.worker.selectorLabels" -}}
 {{ include "url-shortener.selectorLabels" . }}
 app.kubernetes.io/component: worker
+{{- end -}}
+
+{{/*
+API replica count and resources.
+
+infrastructure/environments/<env>/values.yaml sets `replicaCount` and
+`resources` at the ROOT of the values tree; the chart's own defaults live under
+`api`. Helm merges unrecognised top-level keys without complaint, so reading
+only `.Values.api.*` would accept the production file and silently ignore it —
+including its deliberate omission of a CPU limit, which would then be
+reinstated from the chart default and throttle the redirect path.
+
+Root wins when set. `default` treats null and {} as unset, so a chart used
+without an environment file behaves exactly as before.
+*/}}
+{{- define "url-shortener.api.replicaCount" -}}
+{{- default .Values.api.replicaCount .Values.replicaCount -}}
+{{- end -}}
+
+{{- define "url-shortener.api.resources" -}}
+{{- toYaml (default .Values.api.resources .Values.resources) -}}
+{{- end -}}
+
+{{/*
+The number of API replicas that will actually exist at steady state.
+
+The HPA's floor when autoscaling is on, otherwise the replica count. The PDB
+guard needs this rather than autoscaling.minReplicas: with autoscaling
+disabled, minReplicas is still whatever the chart default says, so comparing
+against it would happily emit minAvailable: 2 alongside a single replica — a
+budget that can never be satisfied and that deadlocks every node drain.
+*/}}
+{{- define "url-shortener.api.replicaFloor" -}}
+{{- if .Values.autoscaling.enabled -}}
+{{- .Values.autoscaling.minReplicas -}}
+{{- else -}}
+{{- include "url-shortener.api.replicaCount" . -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+PodDisruptionBudget minAvailable for the API.
+
+An explicit value always wins. When unset it is derived as one below the
+replica floor, which is the invariant the budget actually encodes: permit
+exactly one voluntary eviction at a time and never fewer than one survivor.
+
+Derived rather than fixed because the floor differs per environment
+(infrastructure/environments/staging sets minReplicas: 2, production sets 3)
+and a hardcoded default of 2 is simultaneously correct for production and a
+permanent drain deadlock for staging.
+*/}}
+{{- define "url-shortener.api.pdbMinAvailable" -}}
+{{- if .Values.podDisruptionBudget.minAvailable -}}
+{{- .Values.podDisruptionBudget.minAvailable -}}
+{{- else -}}
+{{- max 1 (sub (int (include "url-shortener.api.replicaFloor" .)) 1) -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "url-shortener.serviceAccountName" -}}

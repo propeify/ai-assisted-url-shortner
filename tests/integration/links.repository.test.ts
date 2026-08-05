@@ -281,7 +281,7 @@ describe('expireBatch', () => {
 });
 
 describe('countByOwner', () => {
-  it('counts only the owner\'s live links', async () => {
+  it("counts only the owner's live links", async () => {
     await links.insertIfCodeAvailable(newLink());
     const gone = await links.insertIfCodeAvailable(newLink());
     await links.insertIfCodeAvailable(newLink({ ownerId: otherOwnerId }));

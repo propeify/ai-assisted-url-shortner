@@ -1,0 +1,12 @@
+# Helm values — dev
+# Only environment-specific overrides. Shared defaults live in the chart.
+environment: dev
+replicaCount: 1
+autoscaling: { enabled: false }
+resources:
+  requests: { cpu: 100m, memory: 128Mi }
+  limits: { memory: 256Mi }
+config:
+  LOG_LEVEL: debug
+  LOG_PRETTY: 'true'
+  RATE_LIMIT_ENABLED: 'false'
