@@ -1,0 +1,174 @@
+# Default-deny is the base case; everything below is an explicit exception.
+#
+# Written this way round because the alternative — allow-by-default with denies
+# bolted on — fails open. A new pod added to the namespace next quarter should
+# be unreachable until someone says otherwise.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/part-of: url-shortener
+spec:
+  # Empty selector = every pod in the namespace.
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  # No `ingress:` rules at all: nothing may connect to anything here unless a
+  # later policy allows it. Policies are additive, so this cannot be
+  # accidentally widened by editing it — only by adding an explicit allow.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-allow-ingress-controller
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/name: url-shortener
+    app.kubernetes.io/component: api
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: url-shortener
+      app.kubernetes.io/component: api
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        # Only the ingress controller. This is what makes TRUST_PROXY=true
+        # safe: if any pod in the cluster could reach port 3000 directly, it
+        # could forge X-Forwarded-For and bypass per-IP rate limiting entirely.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 3000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-allow-prometheus
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/name: url-shortener
+    app.kubernetes.io/component: api
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: url-shortener
+      app.kubernetes.io/component: api
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        # Same port as application traffic — /metrics is served by the same
+        # listener. Separated into its own policy anyway so that revoking
+        # ingress-controller access during an incident does not also blind
+        # monitoring.
+        - protocol: TCP
+          port: 3000
+---
+# Egress is restricted separately. An unrestricted egress policy in a URL
+# shortener is the SSRF mitigation's second line of defence: the application
+# already refuses to shorten links pointing at private ranges, but a bug there
+# should not become a route to 169.254.169.254 or to arbitrary internal
+# services.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-egress
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/part-of: url-shortener
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-dependencies
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/part-of: url-shortener
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: url-shortener
+  policyTypes:
+    - Egress
+  egress:
+    # Cluster DNS. Without this every other rule below fails at resolution and
+    # the symptom looks like a database outage.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+    # Postgres and Redis live outside the cluster (RDS / ElastiCache), so they
+    # are reached by CIDR rather than by pod selector. Restricted to the VPC's
+    # private data subnets and the two ports, with the link-local metadata
+    # address excluded explicitly.
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.0/16
+            except:
+              # EC2/EKS instance metadata. Reachable from a pod on the host
+              # network path; an SSRF that got this far would return IAM
+              # credentials for the node role.
+              - 169.254.169.254/32
+      ports:
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 6379
+
+    # OTLP traces to the in-cluster collector.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+      ports:
+        - protocol: TCP
+          port: 4318
+
+    # Outbound HTTPS/HTTP for the SSRF pre-flight DNS/reachability check on
+    # link creation. Public internet only — RFC1918, loopback, link-local and
+    # CGNAT ranges are carved out so this cannot become an internal port
+    # scanner.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+              - 100.64.0.0/10
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 80

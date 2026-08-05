@@ -1,0 +1,104 @@
+{{ .Chart.Name }} {{ .Chart.Version }} (app {{ .Chart.AppVersion }}) released as "{{ .Release.Name }}" in namespace {{ .Release.Namespace }}.
+
+Image: {{ include "url-shortener.image" . }}
+{{- if not .Values.image.digest }}
+
+  NOTE: deployed by TAG, not digest. A tag can be repointed at different bytes
+  after it was scanned, so what is running is not provably what was tested.
+  The CD pipeline supplies image.digest for staging and production.
+{{- end }}
+
+VERIFY THE ROLLOUT
+------------------
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "url-shortener.fullname" . }}-api --timeout=300s
+{{- if .Values.worker.enabled }}
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "url-shortener.fullname" . }}-worker --timeout=180s
+{{- end }}
+
+The three health endpoints answer three different questions. Check the right
+one for the question you are asking:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "url-shortener.fullname" . }}-api 8080:{{ .Values.service.port }}
+
+  /live    Is the process alive?              No dependency checks, ever.
+  /ready   Should it receive traffic?         Postgres only.
+  /health  Operator detail.                   Reports "degraded" as HTTP 200 —
+           the service IS serving; only a Postgres failure returns 503.
+
+  A "degraded" /health with Redis down is EXPECTED behaviour, not an incident:
+  redirects fall through to Postgres via the circuit breaker and get slower,
+  not unavailable. Pods stay Ready on purpose.
+
+{{- if .Values.ingress.enabled }}
+
+ENDPOINTS
+---------
+{{- range .Values.ingress.hosts }}
+  http{{ if $.Values.ingress.tls.enabled }}s{{ end }}://{{ .host }}
+{{- end }}
+{{- end }}
+
+CAPACITY
+--------
+{{- if .Values.autoscaling.enabled }}
+  Autoscaling {{ .Values.autoscaling.minReplicas }}-{{ .Values.autoscaling.maxReplicas }} on CPU {{ .Values.autoscaling.targetCPUUtilizationPercentage }}%{{ if .Values.autoscaling.customMetric.enabled }} and {{ .Values.autoscaling.customMetric.name }} @ {{ .Values.autoscaling.customMetric.targetAverageValue }}/pod{{ end }}.
+
+  The ceiling is a DATABASE limit, not a traffic one:
+  {{ .Values.autoscaling.maxReplicas }} pods x PG_POOL_MAX {{ index .Values.config "PG_POOL_MAX" }} = {{ mul (int .Values.autoscaling.maxReplicas) (int (index .Values.config "PG_POOL_MAX")) }} connections.
+  Raise maxReplicas only after confirming RDS max_connections can take it.
+{{- if .Values.autoscaling.customMetric.enabled }}
+
+  The custom metric requires prometheus-adapter to be publishing
+  `{{ .Values.autoscaling.customMetric.name }}`. Confirm before relying on it —
+  a missing custom metric does not fail the HPA, it silently degrades it to
+  CPU-only scaling:
+
+    kubectl get --raw "/apis/custom.metrics.k8s.io/v1beta1" | grep {{ .Values.autoscaling.customMetric.name }}
+{{- end }}
+{{- else }}
+  Autoscaling DISABLED — fixed at {{ .Values.api.replicaCount }} replicas.
+{{- end }}
+
+SECRETS
+-------
+{{- if eq .Values.secrets.mode "external" }}
+  Projected from AWS Secrets Manager ({{ .Values.secrets.externalSecrets.remoteSecretName }}) by the
+  External Secrets Operator. If pods are stuck in CrashLoopBackOff at boot, the
+  configuration validator is the first place to look:
+
+    kubectl -n {{ .Release.Namespace }} get externalsecret {{ include "url-shortener.fullname" . }}-secrets
+    kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "url-shortener.fullname" . }}-api --previous
+
+  Note that rotating the upstream secret does NOT restart pods — env is read
+  once at boot. After a rotation:
+
+    kubectl -n {{ .Release.Namespace }} rollout restart deploy/{{ include "url-shortener.fullname" . }}-api
+{{- else }}
+  *** secrets.mode=inline — LOCAL CLUSTERS ONLY. ***
+
+  These values are readable via `helm get values {{ .Release.Name }}` by anyone
+  with access to the release. Do not use this mode on a shared cluster.
+{{- end }}
+
+MIGRATIONS
+----------
+{{- if eq .Values.migrations.mode "hook" }}
+  Ran as a pre-upgrade Job before any pod was replaced, so a bad migration
+  aborts the release rather than crash-looping a half-rolled fleet.
+{{- else }}
+  Run as an init container on every API pod. Concurrent replicas are safe: the
+  runner takes a PostgreSQL advisory lock, so one pod applies and the rest wait
+  and find nothing pending.
+
+  Consider migrations.mode=hook for production — it fails the release BEFORE
+  the rollout starts instead of during it.
+{{- end }}
+
+ROLLBACK
+--------
+  helm rollback {{ .Release.Name }} --namespace {{ .Release.Namespace }} --wait
+
+  Helm rollback reverts the manifests. It does NOT revert schema migrations.
+  If the release included a migration, roll the schema back deliberately and
+  separately before rolling back the image — an old binary against a new schema
+  is only safe if the migration was written to be backward-compatible.

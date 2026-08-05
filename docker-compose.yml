@@ -2,12 +2,14 @@
 # ai-assisted-url-shortener — local development stack
 # =============================================================================
 #
-# SCOPE AT PHASE 1: backing datastores only (PostgreSQL + Redis).
+# Datastores plus the application services.
 #
-# The `api`, `worker` and `web` services are added in Phase 5 once their
-# Dockerfiles exist. Declaring them now would produce a file that fails on
-# `docker compose up`, which violates the project rule that the tree must be
-# buildable at the end of every phase.
+# The `api` and `worker` services build from docker/backend.Dockerfile with the
+# REPOSITORY ROOT as build context -- npm workspaces need the root lockfile.
+#
+# `api` and `worker` run the SAME image with different commands. One image
+# means one thing to build, scan and promote, and removes any possibility of
+# the two drifting to different dependency versions.
 #
 # Usage:
 #   cp .env.example .env
@@ -23,7 +25,6 @@
 name: ai-assisted-url-shortener
 
 services:
-
   # ---------------------------------------------------------------------------
   # PostgreSQL — system of record.
   #
@@ -47,9 +48,9 @@ services:
       # Deterministic collation. Left to the host locale, index ordering can
       # differ between developer machines and CI, producing test failures that
       # reproduce on one laptop and not another.
-      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+      POSTGRES_INITDB_ARGS: '--encoding=UTF8 --locale=C'
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - '${POSTGRES_PORT:-5432}:5432'
     volumes:
       - postgres-data:/var/lib/postgresql/data
       # Anything dropped in docker/postgres/initdb.d runs ONCE, on first
@@ -78,7 +79,11 @@ services:
       # `pg_isready` alone reports ready while the init scripts are still
       # running; scoping it to the app user and database avoids the race where
       # migrations start against a half-initialised cluster.
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-urlshortener} -d ${POSTGRES_DB:-urlshortener} -q"]
+      test:
+        [
+          'CMD-SHELL',
+          'pg_isready -U ${POSTGRES_USER:-urlshortener} -d ${POSTGRES_DB:-urlshortener} -q',
+        ]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -103,13 +108,13 @@ services:
     container_name: aus-redis
     restart: unless-stopped
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - '${REDIS_PORT:-6379}:6379'
     command:
       - redis-server
       - --appendonly
-      - "no"
+      - 'no'
       - --save
-      - ""
+      - ''
       - --maxmemory
       - 256mb
       - --maxmemory-policy
@@ -117,15 +122,109 @@ services:
       # Surface slow commands during development. A single unbounded KEYS or
       # SMEMBERS on the redirect path would blow the p99 latency budget.
       - --slowlog-log-slower-than
-      - "10000"
+      - '10000'
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ['CMD', 'redis-cli', 'ping']
       interval: 5s
       timeout: 3s
       retries: 10
       start_period: 5s
     networks:
       - aus-net
+
+  # ---------------------------------------------------------------------------
+  # API
+  # ---------------------------------------------------------------------------
+  api:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    container_name: aus-api
+    restart: unless-stopped
+    env_file: [.env]
+    environment:
+      # Container-internal DNS names override the localhost values in .env.
+      DATABASE_URL: postgresql://${POSTGRES_USER:-urlshortener}:${POSTGRES_PASSWORD:?required}@postgres:5432/${POSTGRES_DB:-urlshortener}
+      REDIS_URL: redis://redis:6379
+      HTTP_HOST: 0.0.0.0
+      LOG_PRETTY: 'false'
+    ports:
+      - '${HTTP_PORT:-3000}:3000'
+    depends_on:
+      # `service_healthy`, not `service_started`. Starting before PostgreSQL
+      # accepts connections makes the boot succeed or fail at random.
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://localhost:3000/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    # Match the graceful-shutdown budget: SIGTERM starts the drain, and Docker
+    # must not SIGKILL before it completes.
+    stop_grace_period: 30s
+    security_opt: ['no-new-privileges:true']
+    read_only: true
+    tmpfs: [/tmp]
+    networks: [aus-net]
+
+  # ---------------------------------------------------------------------------
+  # Background worker -- same image, different entrypoint.
+  # ---------------------------------------------------------------------------
+  worker:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    container_name: aus-worker
+    restart: unless-stopped
+    command: ['node', 'dist/worker.js']
+    env_file: [.env]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-urlshortener}:${POSTGRES_PASSWORD:?required}@postgres:5432/${POSTGRES_DB:-urlshortener}
+      REDIS_URL: redis://redis:6379
+      LOG_PRETTY: 'false'
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    stop_grace_period: 30s
+    security_opt: ['no-new-privileges:true']
+    read_only: true
+    tmpfs: [/tmp]
+    networks: [aus-net]
+
+  # ---------------------------------------------------------------------------
+  # Admin console
+  # ---------------------------------------------------------------------------
+  web:
+    build:
+      context: .
+      dockerfile: docker/frontend.Dockerfile
+      args:
+        # Empty = same-origin relative calls, which is how this is deployed
+        # behind a single ingress in production.
+        VITE_API_BASE_URL: ''
+    container_name: aus-web
+    restart: unless-stopped
+    ports:
+      - '${WEB_PORT:-8080}:8080'
+    depends_on:
+      api: { condition: service_started }
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '--spider', 'http://localhost:8080/healthz']
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    security_opt: ['no-new-privileges:true']
+    read_only: true
+    tmpfs: [/tmp, /var/cache/nginx, /var/run]
+    networks: [aus-net]
 
 volumes:
   postgres-data:

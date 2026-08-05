@@ -1,0 +1,21 @@
+# Everything here is either irrelevant to a rendered chart or actively
+# dangerous to package. A .env that ends up inside a .tgz is a leaked secret
+# distributed to every consumer of the chart repository.
+.DS_Store
+.git/
+.gitignore
+.idea/
+.vscode/
+*.tmproj
+*.swp
+*.bak
+*.tgz
+.env
+.env.*
+!.env.example
+# Rendered output and CI scratch. Packaging these would ship one environment's
+# resolved values to every other environment.
+rendered/
+*.rendered.yaml
+ci/
+tests/

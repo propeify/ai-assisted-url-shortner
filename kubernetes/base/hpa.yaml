@@ -1,0 +1,76 @@
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: url-shortener-api
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/name: url-shortener
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: url-shortener
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: url-shortener-api
+  # Floor of 3, matching the Deployment: the PDB requires 2 available, and the
+  # zone spread constraint needs 3 to cover 3 AZs. An HPA allowed to scale to 2
+  # overnight would deadlock the next node drain.
+  minReplicas: 3
+  # Ceiling sized against the connection pool, not against traffic:
+  # 40 pods x PG_POOL_MAX 20 = 800 connections, which is inside what the RDS
+  # instance class tolerates. Autoscaling past the database's connection limit
+  # converts a traffic spike into a total outage.
+  maxReplicas: 40
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          # 60% of the 250m request. Low on purpose: this is an event loop, and
+          # queueing delay rises sharply well before the CPU saturates, so
+          # scaling at 80% would mean scaling after the p99 has already blown
+          # the 25ms budget.
+          averageUtilization: 60
+    # CPU alone is a poor signal for an I/O-bound service: a replica can be
+    # saturated on in-flight requests while showing modest CPU. Requests per
+    # pod is the metric the latency budget is actually derived from.
+    #
+    # Exposed by prometheus-adapter as a Pods metric from the app's own
+    # `redirect_total` counter:
+    #   seriesQuery: 'redirect_total{namespace!="",pod!=""}'
+    #   metricsQuery: 'sum(rate(<<.Series>>{<<.LabelMatchers>>}[2m])) by (<<.GroupBy>>)'
+    - type: Pods
+      pods:
+        metric:
+          name: redirect_requests_per_second
+        target:
+          type: AverageValue
+          # 350 RPS/pod. The 2,000 RPS peak target is therefore served by ~6
+          # pods, leaving the 3-replica floor as genuine headroom rather than
+          # steady-state capacity.
+          averageValue: "350"
+  behavior:
+    scaleUp:
+      # React fast. A viral link goes from zero to peak in seconds, and the
+      # in-process LRU is cold on every new pod, so late scaling is doubly
+      # expensive.
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 30
+        - type: Pods
+          value: 4
+          periodSeconds: 30
+      selectPolicy: Max
+    scaleDown:
+      # Five minutes of stability before shrinking. Scaling down eagerly throws
+      # away warm LRU caches and, on a bursty workload, produces a flap that
+      # keeps the fleet permanently cold.
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Percent
+          value: 25
+          periodSeconds: 60
+      selectPolicy: Min

@@ -9,8 +9,17 @@ Engineering** assessment.
 > rejections, quality gates, and validated production readiness. Both are
 > delivered here; see [`docs/`](docs/).
 
-**Status:** Phase 1 of 17 complete — project structure.
-Nothing is runnable yet beyond the datastores. See [Build status](#build-status).
+**Status:** All 17 phases complete. Backend, frontend, containers, CI/CD,
+infrastructure and documentation are in place.
+
+Verified on a running system: **222 tests passing**, **0 dependency
+vulnerabilities**, strict typecheck and type-aware lint clean, and a measured
+**13,263 rps at p99 8.93 ms on the redirect path while Redis was down**.
+
+Not yet proven: CI has never executed, no container has been built (Docker
+Desktop is blocked by macOS XProtect on this machine), and no infrastructure
+has been applied. See [docs/10-production-readiness.md](docs/10-production-readiness.md)
+for the full measured-vs-unverified breakdown.
 
 ---
 
@@ -173,33 +182,43 @@ commit; CI enforces this.
 The project is built in 17 sequenced phases. Each phase leaves the tree in a
 working state.
 
-| # | Phase                  | Status |
-|---|------------------------|--------|
-| 1 | Project structure      | Done   |
-| 2 | Backend initialisation | Next   |
-| 3 | Frontend initialisation | Pending |
-| 4 | Database               | Pending |
-| 5 | Docker                 | Pending |
-| 6 | CI/CD                  | Pending |
-| 7 | Authentication         | Pending |
-| 8 | URL shortener APIs     | Pending |
-| 9 | Analytics              | Pending |
-| 10 | Admin dashboard       | Pending |
-| 11 | Background jobs        | Pending |
-| 12 | Caching                | Pending |
-| 13 | Observability          | Pending |
-| 14 | Security               | Pending |
-| 15 | Testing                | Pending |
-| 16 | Documentation          | Pending |
-| 17 | Production readiness   | Pending |
+| # | Phase | Status |
+|---|---|---|
+| 1 | Project structure | Done |
+| 2 | Backend initialisation | Done |
+| 3 | Frontend initialisation | Done |
+| 4 | Database | Done — migrations verified up/down/up on PostgreSQL 14 |
+| 5 | Docker | Written, **unbuilt** (Docker blocked locally) |
+| 6 | CI/CD | Written, **unrun** |
+| 7 | Authentication | Done — verified live |
+| 8 | URL shortener APIs | Done — verified live |
+| 9 | Analytics | Done — verified live |
+| 10 | Admin dashboard | Done — builds |
+| 11 | Background jobs | Done |
+| 12 | Caching | Done — measured under load |
+| 13 | Observability | Done — metrics verified live |
+| 14 | Security | Done — every control verified live |
+| 15 | Testing | Done |
+| 16 | Documentation | Done |
+| 17 | Production readiness | Done — see the review |
 
-### What works today
+### Quick start
 
-`make doctor`, `make env`, and — once Docker Desktop is running — `make up`
-bringing PostgreSQL and Redis to a healthy state. There is no application code
-yet; that begins in Phase 2.
+```bash
+make doctor       # verify toolchain
+make env          # create .env, then set the three secrets
+make up           # datastores
+make migrate      # apply schema
+make seed         # prints a one-time API key
+make dev          # API on :3000
+make dev-web      # console on :5173
+```
 
----
+Or the whole stack in containers once Docker is available:
+
+```bash
+make up-full      # api + worker + web + datastores
+```
 
 ## Documentation
 

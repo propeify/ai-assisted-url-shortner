@@ -143,7 +143,24 @@ line is validated in Phase 12 with k6.
 | NFR-9  | Consistency            | Link create: read-your-writes. Analytics: eventual, ≤60s lag |                                                                 |
 | NFR-10 | RPO / RTO              | RPO 5 min, RTO 30 min                                 |                                                                        |
 | NFR-11 | Deploy                 | Zero-downtime rolling; no redirect 5xx during deploy  |                                                                        |
-| NFR-12 | Key space              | ≥ 62^7 (3.5×10¹²) — 100M links = 0.003% occupancy     | Keeps collision probability negligible                                 |
+| NFR-12 | Key space              | ≥ 62^7 (3.5×10¹²) — 100M links = 0.0028% occupancy    | Keeps the **per-attempt** collision rate negligible — see correction below |
+
+> **Correction (Phase 2, 2026-08-04).** An earlier draft of this row claimed
+> 0.003% occupancy "keeps collision probability negligible." That inference is
+> wrong. By the birthday bound, collisions become more likely than not at
+> ~√N ≈ **1.88M links**, not 100M. At the design corpus the probability that at
+> least one collision has occurred is indistinguishable from **1** — collisions
+> will occur thousands of times.
+>
+> The design is still correct, but for a different reason. The figure that
+> governs the creation path is the probability that a *single* generation
+> attempt hits a taken code, which equals the occupancy ratio: **2.84×10⁻⁵**,
+> i.e. ~0.000028 expected retries per creation, with a 5-attempt budget failing
+> at probability 1.8×10⁻²³.
+>
+> What makes this safe is the **database unique constraint plus bounded retry**
+> (TR-4), not the keyspace being collision-free — which it is not. Verified in
+> `backend/src/infrastructure/security/ShortCodeGenerator.test.ts`.
 
 **NFR-7 + NFR-8 together are the core reliability thesis:** the redirect path must
 survive the failure of the analytics pipeline, the write path, and even the primary

@@ -1,0 +1,129 @@
+# =============================================================================
+# Production overrides.
+#
+# Only the deltas from values.yaml appear here. Duplicating unchanged keys is
+# how the two files drift and how a "production" setting quietly reverts to a
+# default nobody re-read.
+#
+#   helm upgrade --install url-shortener kubernetes/helm/url-shortener \
+#     -f kubernetes/helm/url-shortener/values.yaml \
+#     -f kubernetes/helm/url-shortener/values-production.yaml \
+#     -f infrastructure/environments/production/values.yaml
+# =============================================================================
+
+image:
+  # Never IfNotPresent in production: with a mutable tag, a node that already
+  # has a cached layer serves the old code while its neighbours serve the new,
+  # and the deploy appears successful. CD supplies a digest, which makes this
+  # moot — this is the belt to that braces.
+  pullPolicy: Always
+
+api:
+  replicaCount: 6
+  resources:
+    requests:
+      # Doubled against dev. Production p99 is measured, not hoped for, and the
+      # request is what the scheduler and the HPA both reason about — an
+      # under-requested pod gets packed onto a node that cannot feed it.
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+  topologySpread:
+    enabled: true
+    # Hard in both dimensions here. Production runs enough nodes across 3 AZs
+    # that a per-node hard constraint is always satisfiable, and losing a node
+    # must cost strictly less than a third of capacity.
+    zoneWhenUnsatisfiable: DoNotSchedule
+    nodeWhenUnsatisfiable: DoNotSchedule
+
+worker:
+  resources:
+    requests:
+      cpu: 250m
+      memory: 384Mi
+    limits:
+      cpu: "1"
+      memory: 768Mi
+
+migrations:
+  # `hook`, not `initContainer`. A failing migration should abort the release
+  # before a single pod is replaced. With initContainer mode the rollout starts,
+  # the first new pod crash-loops on the migration, and the deploy fails halfway
+  # with two schema-versions' worth of ambiguity to unpick during an incident.
+  mode: hook
+
+ingress:
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-production
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "3"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "10"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "10"
+    nginx.ingress.kubernetes.io/proxy-body-size: 64k
+    nginx.ingress.kubernetes.io/proxy-next-upstream: "error timeout http_502 http_503"
+    nginx.ingress.kubernetes.io/proxy-next-upstream-tries: "2"
+    # Volumetric backstop only. Precise per-key accounting stays in the app,
+    # where it can distinguish a customer from a botnet.
+    nginx.ingress.kubernetes.io/limit-rps: "2000"
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: "5"
+    nginx.ingress.kubernetes.io/load-balance: ewma
+  hosts:
+    - host: s.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+    - host: api.example.com
+      paths:
+        - path: /api
+          pathType: Prefix
+
+autoscaling:
+  minReplicas: 6
+  # 40 pods x PG_POOL_MAX 20 = 800 connections, inside what the production RDS
+  # instance class accepts. This ceiling is a database constraint expressed as
+  # a replica count.
+  maxReplicas: 40
+  targetCPUUtilizationPercentage: 60
+  customMetric:
+    enabled: true
+    targetAverageValue: "350"
+
+podDisruptionBudget:
+  # Still absolute, but raised with the replica floor: 4 of 6 keeps two full
+  # AZs' worth of capacity through a simultaneous node drain and AZ event.
+  minAvailable: 4
+
+metrics:
+  serviceMonitor:
+    enabled: true
+    interval: 15s
+
+networkPolicy:
+  enabled: true
+
+secrets:
+  mode: external
+  externalSecrets:
+    remoteSecretName: url-shortener/production/app
+    # Shorter than dev: a compromised credential's exposure window after
+    # rotation is bounded by this plus the pod restart the pipeline triggers.
+    refreshInterval: 15m
+
+config:
+  LOG_LEVEL: info
+  SHORTENER_BASE_URL: https://s.example.com
+  CORS_ALLOWED_ORIGINS: https://app.example.com
+  # Raised with the instance class. 40 x 20 stays inside the RDS max_connections.
+  PG_POOL_MAX: "20"
+  PG_POOL_MIN: "4"
+  TRACING_ENABLED: "true"
+  # 1% at production volume. 5% of 2,000 RPS is 100 traces/second, which costs
+  # more in collector capacity than it returns in insight; errors are still
+  # sampled at 100% inside the app.
+  OTEL_TRACES_SAMPLER_ARG: "0.01"
+  # 90 days of raw click events is the GDPR-relevant retention. Rollups are
+  # kept indefinitely, so history survives the prune.
+  ANALYTICS_RAW_RETENTION_DAYS: "90"

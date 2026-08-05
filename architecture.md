@@ -91,6 +91,15 @@ serious vulnerabilities by default:
   tenant has created. Mitigation: opaque, randomly generated codes over a
   3.5×10¹² keyspace. Opacity here is a *security control*, not aesthetics.
 
+> **On keyspace sizing.** It is tempting to justify a 7-character code by
+> occupancy — 100M links in 3.5×10¹² is 0.0028%, therefore "collisions are
+> negligible." That reasoning does not hold. The birthday bound puts the
+> collision threshold at ~1.88M links, so at the design corpus collisions are
+> *certain*, not negligible. What is actually negligible is the chance that any
+> **individual** generation attempt collides (2.84×10⁻⁵), and collisions are
+> absorbed by a unique constraint plus bounded retry. The correctness of this
+> design rests on the constraint, not on the keyspace.
+
 A fourth is inherent and cannot be designed away: the service is, by
 definition, an open redirect. It is managed operationally — ingress validation,
 audit logging, per-key rate limits, and a takedown kill switch — because the

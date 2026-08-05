@@ -1,0 +1,239 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "url-shortener.fullname" . }}-api
+  labels:
+    {{- include "url-shortener.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  # Omitted entirely when the HPA is enabled. Leaving replicas set means every
+  # `helm upgrade` resets the count to the chart's value and undoes whatever
+  # the autoscaler had decided — a self-inflicted capacity drop mid-incident.
+  replicas: {{ .Values.api.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  # Bounded so CD's `kubectl rollout status` fails rather than hangs; the
+  # automatic rollback is triggered by that failure.
+  progressDeadlineSeconds: 600
+  selector:
+    matchLabels:
+      {{- include "url-shortener.api.selectorLabels" . | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # 0 unavailable keeps full capacity through the rollout: a new pod must
+      # pass readiness before an old one is removed.
+      maxUnavailable: {{ .Values.api.strategy.maxUnavailable }}
+      maxSurge: {{ .Values.api.strategy.maxSurge }}
+  template:
+    metadata:
+      labels:
+        {{- include "url-shortener.labels" . | nindent 8 }}
+        app.kubernetes.io/component: api
+      annotations:
+        # Forces a rollout when only the ConfigMap changed — envFrom is read
+        # once at boot, so without this the change never reaches the process.
+        checksum/config: {{ include "url-shortener.configChecksum" . }}
+        prometheus.io/scrape: {{ .Values.metrics.enabled | quote }}
+        prometheus.io/port: "3000"
+        prometheus.io/path: {{ .Values.metrics.path | quote }}
+        {{- with .Values.api.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "url-shortener.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountToken }}
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      # Must exceed preStop + the app's own drain + REQUEST_TIMEOUT_MS, or the
+      # kubelet SIGKILLs mid-drain and the deploy drops in-flight requests.
+      terminationGracePeriodSeconds: {{ .Values.api.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if .Values.api.topologySpread.enabled }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: {{ .Values.api.topologySpread.zoneWhenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              {{- include "url-shortener.api.selectorLabels" . | nindent 14 }}
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: {{ .Values.api.topologySpread.nodeWhenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              {{- include "url-shortener.api.selectorLabels" . | nindent 14 }}
+      {{- end }}
+      {{- with .Values.api.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.api.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.api.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if and .Values.migrations.enabled (eq .Values.migrations.mode "initContainer") }}
+      initContainers:
+        # Runs on every replica. Safe because the migration runner takes a
+        # PostgreSQL session-level advisory lock before touching the schema:
+        # the first pod applies, the rest block, then find nothing pending.
+        # Without that lock, three simultaneous replicas race into a
+        # half-applied schema.
+        #
+        # Production uses migrations.mode=hook instead, so a bad migration
+        # aborts the release before any pod is replaced.
+        - name: migrate
+          image: {{ include "url-shortener.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: {{ include "url-shortener.migrateCommand" . }}
+          envFrom:
+            {{- include "url-shortener.envFrom" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.migrations.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      {{- end }}
+      containers:
+        - name: api
+          image: {{ include "url-shortener.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # No `command` override: the image's ENTRYPOINT is dumb-init, and
+          # replacing it removes the PID-1 process that forwards SIGTERM —
+          # silently disabling graceful shutdown.
+          ports:
+            - name: http
+              containerPort: 3000
+              protocol: TCP
+          envFrom:
+            {{- include "url-shortener.envFrom" . | nindent 12 }}
+          env:
+            {{- include "url-shortener.podEnv" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.api.resources | nindent 12 }}
+          # /live only. A liveness probe that checks dependencies converts a
+          # database blip into the kubelet killing every healthy replica.
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.api.probes.liveness.path }}
+              port: http
+            periodSeconds: {{ .Values.api.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.api.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.api.probes.liveness.failureThreshold }}
+          # /ready checks Postgres only. Redis down is a latency cost the
+          # architecture absorbs; failing readiness for it would drain the whole
+          # fleet out of the load balancer over a survivable outage.
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.api.probes.readiness.path }}
+              port: http
+            periodSeconds: {{ .Values.api.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.api.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.api.probes.readiness.failureThreshold }}
+            successThreshold: 1
+          # Holds liveness off during boot so a slow start is not misdiagnosed
+          # as a crash-loop and killed before it finishes.
+          startupProbe:
+            httpGet:
+              path: {{ .Values.api.probes.startup.path }}
+              port: http
+            periodSeconds: {{ .Values.api.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.api.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.api.probes.startup.failureThreshold }}
+          lifecycle:
+            preStop:
+              exec:
+                # Runs BEFORE SIGTERM, covering the window in which the pod is
+                # Terminating but kube-proxy and the ingress controller have not
+                # yet stopped sending it traffic. This is the fix for 502s on
+                # deploy; the app's own post-SIGTERM drain is a second layer.
+                command: ["/bin/sh", "-c", "sleep {{ .Values.api.preStopSleepSeconds }}"]
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          volumeMounts:
+            # readOnlyRootFilesystem still needs somewhere for Node's temp
+            # files. An emptyDir dies with the pod; a writable root does not.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+{{- if and .Values.migrations.enabled (eq .Values.migrations.mode "hook") }}
+---
+# Pre-install/pre-upgrade migration Job.
+#
+# Runs to completion and must succeed before Helm touches any Deployment, so a
+# bad migration fails the RELEASE rather than crash-looping a partially-rolled
+# fleet with two schema versions live at once.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "url-shortener.fullname" . }}-migrate-{{ .Release.Revision }}
+  labels:
+    {{- include "url-shortener.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migrate
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    # Weight -5 so this runs before any other pre-* hook.
+    helm.sh/hook-weight: "-5"
+    # Failed hook Jobs are KEPT. Deleting them on failure destroys the only
+    # copy of the logs explaining why the release aborted.
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  # Bounded retries. An unbounded backoffLimit turns a genuinely broken
+  # migration into a Job that retries until the release times out, with the
+  # real error buried thousands of lines up.
+  backoffLimit: 2
+  # Hard ceiling so a migration that takes a lock and waits forever fails the
+  # release instead of hanging the pipeline.
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        {{- include "url-shortener.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: migrate
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ include "url-shortener.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "url-shortener.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # Advisory-locked, so even a stray concurrent run (a retried Job, a
+          # manual invocation) is serialised rather than racing.
+          command: {{ include "url-shortener.migrateCommand" . }}
+          envFrom:
+            {{- include "url-shortener.envFrom" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.migrations.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+{{- end }}

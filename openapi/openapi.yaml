@@ -1,0 +1,606 @@
+# =============================================================================
+# ai-assisted-url-shortener — API contract
+#
+# OpenAPI 3.1.0. This document is the source of truth for the HTTP surface:
+# the Postman collection is generated from it, and the contract tests assert
+# the implementation against it.
+#
+# Error responses are RFC 9457 (formerly RFC 7807) problem documents. Clients
+# branch on `code`, never on `detail` — messages may be reworded, codes are
+# stable.
+# =============================================================================
+openapi: 3.1.0
+
+info:
+  title: AI-Assisted URL Shortener
+  version: 0.1.0
+  summary: URL shortening with click analytics and tiered reliability
+  description: |
+    ## Reliability tiers
+
+    The API is split into two availability tiers with deliberately different
+    guarantees:
+
+    | Tier | Path | Availability | Auth |
+    |------|------|--------------|------|
+    | 0 | `GET /{code}` | 99.95% | **None** — short links are public by definition |
+    | 1 | `/api/v1/*` | 99.9% | API key required |
+
+    The redirect path is designed to keep serving when the analytics pipeline,
+    the write path, and even PostgreSQL are unavailable. Analytics is
+    explicitly lossy under duress: click events are dropped rather than
+    back-pressuring a redirect.
+
+    ## Redirect semantics
+
+    `302` is the default. A `301` is cached by the browser indefinitely, which
+    permanently destroys click analytics and makes takedown impossible — the
+    client simply stops asking us. `301` is available as an explicit per-link
+    override for callers who understand that trade-off.
+
+    A code that never existed returns `404`. A code that existed and is now
+    expired, deleted or disabled returns **`410 Gone`**. The distinction is
+    meaningful: `404` invites a retry with a corrected code, `410` does not.
+
+    ## Destination URL restrictions
+
+    Submitted URLs are validated at ingress and rejected with `422` if they:
+
+    - use a scheme other than `http`/`https` (blocks stored XSS via `javascript:`/`data:`)
+    - resolve to a private, loopback, link-local or cloud-metadata address (blocks SSRF)
+    - contain embedded credentials
+    - point back at this service (redirect loops)
+
+    DNS resolution **fails closed** — an unresolvable hostname is rejected.
+
+    ## Analytics accuracy
+
+    Counts are approximate by design. Unique visitors are derived from a
+    rotating keyed hash (raw IP addresses are never stored), so the figure is
+    a lower bound. Automated traffic is flagged, not discarded: `totalClicks`
+    includes bots, `humanClicks` does not.
+  license:
+    name: MIT
+    identifier: MIT
+
+servers:
+  - url: http://localhost:3000
+    description: Local development
+  - url: https://api.example.com
+    description: Production
+
+tags:
+  - name: Redirect
+    description: Public redirect path (Tier 0). No authentication.
+  - name: Links
+    description: Link management (Tier 1). API key required.
+  - name: Analytics
+    description: Click analytics (Tier 1). API key required.
+  - name: Operations
+    description: Health, readiness, liveness and metrics.
+
+security:
+  - ApiKeyAuth: []
+
+paths:
+  /{code}:
+    get:
+      tags: [Redirect]
+      operationId: resolveShortCode
+      summary: Resolve a short code and redirect
+      description: |
+        The hot path. Unauthenticated — a short link that required a credential
+        would not be a short link.
+
+        Records a click asynchronously. The click is never awaited, so
+        analytics can neither delay nor fail a redirect.
+      security: []
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9_-]{1,64}$'
+          example: aB3xY9k
+      responses:
+        '302':
+          description: Redirect to the destination
+          headers:
+            Location:
+              schema: { type: string, format: uri }
+            Cache-Control:
+              description: Kept short so takedown latency stays bounded
+              schema: { type: string }
+            Referrer-Policy:
+              description: Always `no-referrer` — our path must not leak to the destination
+              schema: { type: string }
+        '404':
+          description: No such code has ever existed
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '410':
+          description: The code existed and is permanently gone (expired, deleted or disabled)
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503':
+          description: |
+            Every resolution tier is exhausted (cache miss and database
+            unavailable). Retryable.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /api/v1/links:
+    post:
+      tags: [Links]
+      operationId: createLink
+      summary: Create a short link
+      description: |
+        Requires the `links:write` scope.
+
+        The destination is **immutable** once created. A mutable link is a
+        phishing primitive — shorten something benign, get it trusted and
+        shared, then swap the target — so there is deliberately no update
+        endpoint.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: |
+            Opaque client-generated key. A retry carrying the same key returns
+            the original response instead of minting a second link. A replay
+            with the same key but a **different body** is rejected with `409`.
+          schema: { type: string, maxLength: 255 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateLinkRequest' }
+            examples:
+              minimal:
+                summary: Generated code
+                value: { url: 'https://example.com/a-very-long-path' }
+              customAlias:
+                summary: Vanity alias with expiry
+                value:
+                  url: 'https://example.com/campaign'
+                  alias: summer-sale
+                  expiresAt: '2026-12-31T23:59:59Z'
+      responses:
+        '201':
+          description: Created
+          headers:
+            Location:
+              description: URI of the created resource — not the short URL
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Link' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: The requested alias is already taken or is reserved
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '422':
+          description: |
+            Validation failed, or the destination was rejected by an ingress
+            safety rule. Inspect `errors.reason` for which rule fired.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+              examples:
+                ssrf:
+                  summary: SSRF — cloud metadata endpoint
+                  value:
+                    type: https://errors.url-shortener.dev/unsafe-url
+                    title: Validation Failed
+                    status: 422
+                    detail: Destination URL must not target a private or reserved network
+                    instance: 0f9c1b6e-2a41-4a8e-9f1a-6a3f0f5d2b77
+                    code: UNSAFE_URL
+                    errors: { reason: private_network, host: '169.254.169.254' }
+                xss:
+                  summary: Stored XSS — javascript scheme
+                  value:
+                    type: https://errors.url-shortener.dev/unsafe-url
+                    title: Validation Failed
+                    status: 422
+                    detail: 'Scheme "javascript" is not permitted. Allowed: http, https'
+                    instance: 0f9c1b6e-2a41-4a8e-9f1a-6a3f0f5d2b77
+                    code: UNSAFE_URL
+                    errors: { reason: scheme_not_allowed, scheme: javascript }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+    get:
+      tags: [Links]
+      operationId: listLinks
+      summary: List links owned by the caller
+      description: |
+        **Keyset pagination, not offset.** `OFFSET` degrades linearly — the
+        database scans and discards every skipped row — and is unstable: a row
+        inserted mid-pagination shifts every subsequent page, silently
+        duplicating or skipping items. Pass `nextCursor` from the previous
+        response.
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: string }
+          description: Opaque cursor from a previous response. Do not construct one.
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+          description: Clamped to 100 rather than rejected.
+        - name: search
+          in: query
+          schema: { type: string, maxLength: 255 }
+      responses:
+        '200':
+          description: A page of links
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LinkPage' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /api/v1/links/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Links]
+      operationId: getLink
+      summary: Fetch a single link
+      description: |
+        A link belonging to another tenant returns **404, not 403**. Returning
+        403 would confirm the id exists, which is an enumeration oracle across
+        tenant boundaries.
+      responses:
+        '200':
+          description: The link
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Link' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Links]
+      operationId: deleteLink
+      summary: Delete a link
+      description: |
+        Soft delete — the row is retained so analytics keep their referent.
+        The code subsequently returns `410`, never `404`.
+
+        This is the abuse takedown path. Cache invalidation happens before the
+        response returns, so the caller is not told the link is dead while it
+        is still redirecting. Note that other replicas may serve the link from
+        their in-process cache for up to `LOCAL_CACHE_TTL_MS` (default 5s) —
+        a documented, bounded window.
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/links/{id}/analytics:
+    get:
+      tags: [Analytics]
+      operationId: getLinkAnalytics
+      summary: Click analytics for a link
+      description: |
+        Requires the `analytics:read` scope.
+
+        Served from pre-aggregated rollup tables, never from raw events — which
+        is what keeps this inside the 500ms budget as the events table grows
+        past a billion rows. Rollups lag raw events by up to 60 seconds.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+          description: Defaults to 30 days before `to`.
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+          description: Defaults to now.
+        - name: granularity
+          in: query
+          schema: { type: string, enum: [hour, day], default: hour }
+      responses:
+        '200':
+          description: Analytics
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LinkAnalytics' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422':
+          description: Invalid time range
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /live:
+    get:
+      tags: [Operations]
+      operationId: liveness
+      summary: Liveness probe
+      description: |
+        **Never checks a dependency.** If it did, a database blip would cause
+        the orchestrator to kill every healthy replica — converting a
+        recoverable dependency outage into a total outage and a crash-loop.
+      security: []
+      responses:
+        '200':
+          description: The process is alive
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, const: alive }
+                  service: { type: string }
+
+  /ready:
+    get:
+      tags: [Operations]
+      operationId: readiness
+      summary: Readiness probe
+      description: |
+        Checks PostgreSQL only. **Redis is deliberately excluded** — a Redis
+        outage costs latency, not availability, so removing replicas from the
+        load balancer for it would make an incident strictly worse.
+
+        Returns 503 once shutdown begins, so the load balancer drains this
+        replica before it stops accepting connections.
+      security: []
+      responses:
+        '200': { description: Ready to receive traffic }
+        '503': { description: Not ready, or draining }
+
+  /health:
+    get:
+      tags: [Operations]
+      operationId: health
+      summary: Operator diagnostics
+      description: |
+        Human-facing detail. Never used by an orchestrator for scheduling.
+
+        Reports `degraded` with HTTP **200** when Redis is down but PostgreSQL
+        is up: the service *is* serving, and an automated consumer must not
+        treat degradation as failure.
+      security: []
+      responses:
+        '200':
+          description: Healthy or degraded
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
+        '503': { description: Unhealthy — PostgreSQL unreachable }
+
+  /metrics:
+    get:
+      tags: [Operations]
+      operationId: metrics
+      summary: Prometheus metrics
+      description: |
+        No metric is labelled with a short code, link id, API key or URL —
+        those are unbounded label sets that would destroy any Prometheus
+        instance pointed at them. Per-link figures belong in the analytics API.
+      security: []
+      responses:
+        '200':
+          description: Prometheus exposition format
+          content:
+            text/plain: { schema: { type: string } }
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: |
+        Keys are shown exactly once, at creation, and are stored only as a
+        peppered HMAC — they cannot be recovered.
+
+        All authentication failures (missing, malformed, unknown, revoked,
+        expired) return an identical `401`. Differentiating them would tell an
+        attacker which guesses were real keys.
+
+  responses:
+    Unauthorized:
+      description: Missing or invalid API key
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: Authenticated, but the key lacks the required scope
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotFound:
+      description: No such resource, or it belongs to another tenant
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    RateLimited:
+      description: Quota exceeded
+      headers:
+        Retry-After:
+          schema: { type: integer }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+
+  schemas:
+    CreateLinkRequest:
+      type: object
+      required: [url]
+      additionalProperties: false
+      properties:
+        url:
+          type: string
+          format: uri
+          maxLength: 2048
+          description: Absolute `http`/`https` URL. Subject to ingress safety validation.
+        alias:
+          type: string
+          minLength: 4
+          maxLength: 32
+          pattern: '^[A-Za-z0-9_-]+$'
+          description: |
+            Optional vanity code. Stored case-sensitively but unique
+            case-insensitively, so `PayPal` cannot be squatted once `paypal`
+            exists. Reserved words are rejected with 409.
+        expiresAt:
+          type: string
+          format: date-time
+          description: Must be in the future. After it passes, the code returns 410.
+        redirectStatus:
+          type: integer
+          enum: [301, 302, 307, 308]
+          default: 302
+        metadata:
+          type: object
+          additionalProperties: { type: string, maxLength: 512 }
+          maxProperties: 20
+
+    Link:
+      type: object
+      required: [id, shortCode, shortUrl, destinationUrl, status, redirectStatus, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        shortCode: { type: string, example: aB3xY9k }
+        shortUrl: { type: string, format: uri }
+        destinationUrl: { type: string, format: uri }
+        status: { type: string, enum: [active, deleted, disabled] }
+        redirectStatus: { type: integer, enum: [301, 302, 307, 308] }
+        isCustomAlias: { type: boolean }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: [string, 'null'], format: date-time }
+
+    LinkPage:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Link' }
+        nextCursor:
+          type: [string, 'null']
+          description: Pass as `cursor` for the next page. `null` at the end.
+
+    LinkAnalytics:
+      type: object
+      properties:
+        linkId: { type: string, format: uuid }
+        shortCode: { type: string }
+        totalClicks:
+          type: integer
+          description: Includes automated traffic.
+        humanClicks:
+          type: integer
+          description: Excludes traffic classified as automated.
+        uniqueVisitors:
+          type: integer
+          description: |
+            Lower-bound approximation. Derived from a rotating keyed hash, so
+            a visitor is not correlatable across rotation windows.
+        firstClickAt: { type: [string, 'null'], format: date-time }
+        lastClickAt: { type: [string, 'null'], format: date-time }
+        timeSeries:
+          type: array
+          items:
+            type: object
+            properties:
+              bucketStart: { type: string, format: date-time }
+              totalClicks: { type: integer }
+              humanClicks: { type: integer }
+              uniqueVisitors: { type: integer }
+        topCountries:
+          type: array
+          items: { $ref: '#/components/schemas/DimensionCount' }
+        topReferrers:
+          type: array
+          items: { $ref: '#/components/schemas/DimensionCount' }
+        deviceBreakdown:
+          type: array
+          items: { $ref: '#/components/schemas/DimensionCount' }
+        _approximation:
+          type: string
+          description: |
+            Machine-readable caveat, stated in the payload rather than only in
+            the docs, because a consumer treating these as exact will draw
+            wrong conclusions.
+
+    DimensionCount:
+      type: object
+      properties:
+        value: { type: string }
+        count: { type: integer }
+
+    Health:
+      type: object
+      properties:
+        status: { type: string, enum: [healthy, degraded, unhealthy] }
+        service: { type: string }
+        version: { type: string }
+        uptime: { type: integer }
+        checks:
+          type: object
+          properties:
+            database: { type: string, enum: [up, down] }
+            redis: { type: string, enum: [up, down] }
+        circuits: { type: object }
+        cache: { type: object }
+        analyticsBuffered: { type: integer }
+        dbPool: { type: object }
+
+    Problem:
+      type: object
+      description: RFC 9457 problem document.
+      required: [type, title, status, detail, instance, code]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer }
+        detail:
+          type: string
+          description: |
+            Human-readable. **Never branch on this** — wording may change.
+            For `500` responses this is deliberately generic: internal
+            exception text leaks table names, paths and query fragments.
+        instance:
+          type: string
+          description: Correlation id. Matches `x-request-id` and the log entry.
+        code:
+          type: string
+          description: Stable machine-readable identifier. Branch on this.
+          enum:
+            - VALIDATION_FAILED
+            - UNSAFE_URL
+            - LINK_NOT_FOUND
+            - LINK_GONE
+            - ALIAS_UNAVAILABLE
+            - UNAUTHENTICATED
+            - FORBIDDEN
+            - RATE_LIMIT_EXCEEDED
+            - DEPENDENCY_UNAVAILABLE
+            - CODE_GENERATION_EXHAUSTED
+            - ROUTE_NOT_FOUND
+            - INTERNAL_ERROR
+        errors:
+          type: object
+          description: |
+            Structured context. Present only for caller-fixable categories —
+            omitted entirely on `500`, where it could describe internal state.

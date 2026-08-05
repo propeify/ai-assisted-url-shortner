@@ -1,0 +1,246 @@
+name: CI
+
+# Every gate here fails the build. A "quality gate" that only warns is a
+# suggestion, and suggestions get ignored under deadline pressure.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Cancel superseded runs on the same ref. Without this, a rapid push sequence
+# queues builds that are already irrelevant and starves the ones that matter.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '22.8.0'
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Fast gates. No services, no containers — fails within a minute on the
+  # overwhelming majority of broken pushes.
+  # ---------------------------------------------------------------------------
+  static-analysis:
+    name: Lint, typecheck, format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - run: npm ci
+
+      - name: Format check
+        run: npm run format:check
+
+      - name: Lint
+        # --max-warnings=0 is set in the package script. Warnings that never
+        # fail anything accumulate until the output is unreadable.
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+  # ---------------------------------------------------------------------------
+  # Unit tests. No I/O, so no service containers are needed.
+  # ---------------------------------------------------------------------------
+  unit-tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - name: Run unit tests with coverage
+        run: npm run test:coverage --workspace=backend
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage
+          path: backend/coverage/
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Integration tests against real PostgreSQL and Redis.
+  #
+  # Real services, not mocks. The entire point of this tier is to catch the
+  # things a mock cannot: SQL that does not parse, constraints that do not fire,
+  # and parameter type inference — which is exactly how the `last_used_at` bug
+  # in this codebase reached a running system undetected.
+  # ---------------------------------------------------------------------------
+  integration-tests:
+    name: Integration tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16.4-alpine
+        env:
+          POSTGRES_USER: urlshortener
+          POSTGRES_PASSWORD: ci_password
+          POSTGRES_DB: urlshortener_test
+        ports: ['5432:5432']
+        # Without a health check the job races the database and fails
+        # intermittently — the worst kind of CI failure, because it teaches
+        # people to re-run rather than investigate.
+        options: >-
+          --health-cmd "pg_isready -U urlshortener -d urlshortener_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+      redis:
+        image: redis:7.4-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgresql://urlshortener:ci_password@localhost:5432/urlshortener_test
+      REDIS_URL: redis://localhost:6379
+      SHORTENER_BASE_URL: http://localhost:3000
+      SHORT_CODE_ALPHABET: '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+      # CI-only values. Real secrets never appear in a workflow file; these
+      # exist solely to satisfy the boot-time validator.
+      API_KEY_HASH_PEPPER: ci_only_pepper_not_a_real_secret_0123456789abcdef
+      VISITOR_HASH_SECRET: ci_only_secret_not_a_real_secret_0123456789abcdef
+      # Integration fixtures point at loopback, which the SSRF guard blocks by
+      # design. Permitted here only because NODE_ENV is `test`; the config
+      # validator refuses this combination when NODE_ENV=production.
+      SSRF_BLOCK_PRIVATE_NETWORKS: 'false'
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+
+      - name: Apply migrations
+        run: npm run migrate --workspace=backend
+
+      - name: Verify migrations are reversible
+        # A migration that cannot be rolled back is a one-way door during an
+        # incident. Proving up/down/up works belongs in CI, not in a runbook.
+        run: |
+          npm run migrate:down --workspace=backend
+          npm run migrate --workspace=backend
+
+      - name: Run integration tests
+        run: npm run test:integration --workspace=backend
+
+  # ---------------------------------------------------------------------------
+  # Supply chain.
+  # ---------------------------------------------------------------------------
+  security:
+    name: Dependency and secret scanning
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history so the secret scan can inspect every commit, not just
+          # the tip. A secret removed in a later commit is still leaked.
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+
+      - name: Audit dependencies
+        # Fails the build. The project currently sits at zero advisories and
+        # the gate exists to keep it there.
+        run: npm audit --audit-level=high
+
+      - name: Scan for committed secrets
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate SBOM
+        run: npx --yes @cyclonedx/cyclonedx-npm --output-file sbom.json --omit dev
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: sbom.json
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # Container build. Runs only after the fast gates pass — building an image
+  # for code that does not lint is wasted minutes.
+  # ---------------------------------------------------------------------------
+  build-image:
+    name: Build container image
+    runs-on: ubuntu-latest
+    needs: [static-analysis, unit-tests]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/backend.Dockerfile
+          push: false
+          load: true
+          tags: url-shortener-api:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Scan image for vulnerabilities
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: url-shortener-api:${{ github.sha }}
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: 'CRITICAL,HIGH'
+
+      - name: Verify the container does not run as root
+        # A container escape that starts as root on the host is a materially
+        # worse incident. Asserted rather than assumed.
+        run: |
+          USER_ID=$(docker run --rm --entrypoint sh url-shortener-api:${{ github.sha }} -c 'id -u')
+          echo "Container uid: $USER_ID"
+          if [ "$USER_ID" = "0" ]; then
+            echo "FAIL: container runs as root"
+            exit 1
+          fi
+
+  # ---------------------------------------------------------------------------
+  # Single required status check. Branch protection points at this one job, so
+  # adding a gate above does not require editing repository settings — a step
+  # that is invariably forgotten.
+  # ---------------------------------------------------------------------------
+  ci-passed:
+    name: CI passed
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [static-analysis, unit-tests, integration-tests, security, build-image]
+    steps:
+      - name: Verify all gates passed
+        run: |
+          if echo '${{ join(needs.*.result, ' ') }}' | grep -qvE '^(success )*success$'; then
+            echo "One or more gates failed: ${{ join(needs.*.result, ', ') }}"
+            exit 1
+          fi
+          echo "All gates passed."

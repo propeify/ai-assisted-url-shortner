@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: url-shortener
+  labels:
+    app.kubernetes.io/name: url-shortener
+    app.kubernetes.io/part-of: url-shortener
+    # Pod Security Admission in `restricted` mode, enforced rather than warned.
+    # The workload already satisfies it (non-root, no capabilities, seccomp);
+    # enforcing it here means a future manifest that quietly drops one of those
+    # controls is rejected at admission instead of running degraded unnoticed.
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

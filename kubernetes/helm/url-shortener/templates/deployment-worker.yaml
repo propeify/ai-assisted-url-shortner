@@ -1,0 +1,86 @@
+{{- if .Values.worker.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "url-shortener.fullname" . }}-worker
+  labels:
+    {{- include "url-shortener.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  replicas: {{ .Values.worker.replicaCount }}
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      {{- include "url-shortener.worker.selectorLabels" . | nindent 6 }}
+  strategy:
+    # Recreate. With one replica a RollingUpdate briefly runs the old and new
+    # worker together, and two schedulers would contend on the same rows for
+    # the same batch. The short gap is free: this is Tier 2 work, and link
+    # expiry is enforced on read as well, so nothing user-visible depends on it.
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        {{- include "url-shortener.labels" . | nindent 8 }}
+        app.kubernetes.io/component: worker
+      annotations:
+        checksum/config: {{ include "url-shortener.configChecksum" . }}
+        # No HTTP listener to scrape. Stated so a cluster-wide scrape rule does
+        # not create a permanently-down target and a permanently-firing alert.
+        prometheus.io/scrape: "false"
+    spec:
+      serviceAccountName: {{ include "url-shortener.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountToken }}
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      # The worker waits for an in-flight batch to finish rather than being
+      # severed mid-transaction.
+      terminationGracePeriodSeconds: {{ .Values.worker.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.worker.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: worker
+          # Same image as the API. One artefact to build, scan and promote,
+          # with no way for the two to drift to different dependency versions.
+          image: {{ include "url-shortener.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # `args`, not `command`: dumb-init must stay PID 1 so SIGTERM is
+          # forwarded and the graceful stop actually happens.
+          args: ["node", "dist/worker.js"]
+          envFrom:
+            {{- include "url-shortener.envFrom" . | nindent 12 }}
+          env:
+            {{- include "url-shortener.podEnv" . | nindent 12 }}
+            - name: SERVICE_NAME
+              value: url-shortener-worker
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+          # No probes: the worker serves no HTTP, and the only honest exec
+          # check ("is PID 1 alive?") duplicates what the kubelet already does.
+          # A wedged job pass is caught by alerting on rollup lag, which a
+          # probe cannot see.
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+{{- end }}

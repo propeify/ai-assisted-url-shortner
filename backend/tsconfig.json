@@ -1,0 +1,60 @@
+{
+  "compilerOptions": {
+    /* Node 22 supports ES2023 natively. Targeting it avoids downlevelling that
+       would obscure stack traces in production. */
+    "target": "ES2023",
+    "lib": ["ES2023"],
+
+    /* NodeNext, not "bundler".
+       There is no bundler in this pipeline: `tsc` emits, `node dist/index.js`
+       runs. Under "bundler" resolution TypeScript happily accepts extensionless
+       relative imports, then Node's ESM loader rejects them at runtime with
+       ERR_MODULE_NOT_FOUND -- a failure that never appears during typecheck and
+       only surfaces after deploy. NodeNext forces explicit ".js" specifiers at
+       author time so the compiler enforces what the runtime requires.
+
+       For the same reason there are no "paths" aliases: tsc does not rewrite
+       them on emit, so they would need a second runtime resolver to work. */
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "types": ["node"],
+
+    /* Strictness. Each flag below targets a concrete defect class.
+       `noUncheckedIndexedAccess` is the highest-value one here: it forces the
+       undefined branch to be handled on every array and record lookup, which is
+       the most common source of runtime TypeErrors in generated code. */
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "exactOptionalPropertyTypes": true,
+    "useUnknownInCatchVariables": true,
+    "forceConsistentCasingInFileNames": true,
+
+    /* Unused-code detection is delegated to ESLint, which understands
+       intentional "_"-prefixed discards. Enabling it here as well produces
+       errors on legitimate signatures that cannot be suppressed cleanly. */
+    "noUnusedLocals": false,
+    "noUnusedParameters": false,
+
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true,
+
+    "sourceMap": true,
+    "declaration": false,
+    "outDir": "dist"
+  },
+  /* The integration/e2e suites live in ../tests so they are not reachable from
+     a production build, but they import application modules directly and must
+     be held to the same strictness. Including them here means
+     `tsc --noEmit` typechecks them; `rootDir` is declared in
+     tsconfig.build.json instead, where the tests are excluded again. */
+  "include": ["src/**/*.ts", "../tests/**/*.ts"],
+  "exclude": ["node_modules", "dist"]
+}

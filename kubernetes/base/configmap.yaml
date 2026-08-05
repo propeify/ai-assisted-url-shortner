@@ -1,0 +1,133 @@
+# Non-secret half of the configuration contract in .env.example.
+#
+# The split is deliberate: anything in here is readable by anyone with `get
+# configmap` in the namespace, so a value only belongs here if leaking it is
+# harmless. The five secret-bearing variables live in the Secret instead.
+#
+# The application validates every one of these at boot and refuses to start on
+# a malformed value, so a typo here fails the rollout loudly at the readiness
+# gate rather than producing a silently misconfigured replica.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: url-shortener-config
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/name: url-shortener
+    app.kubernetes.io/part-of: url-shortener
+data:
+  NODE_ENV: "production"
+  SERVICE_NAME: "url-shortener-api"
+  SERVICE_VERSION: "0.1.0"
+
+  LOG_LEVEL: "info"
+  # Structured JSON only. Pretty-printing costs CPU on the hot path and, more
+  # importantly, produces lines the log pipeline cannot index.
+  LOG_PRETTY: "false"
+
+  HTTP_HOST: "0.0.0.0"
+  HTTP_PORT: "3000"
+  SHORTENER_BASE_URL: "https://s.example.com"
+
+  # Safe only because the pod is unreachable except through the ingress
+  # controller (see networkpolicy.yaml). Without that restriction a client
+  # could forge X-Forwarded-For and walk straight through per-IP rate limits.
+  TRUST_PROXY: "true"
+
+  # Must stay comfortably inside terminationGracePeriodSeconds (40s). If the
+  # app's own budget exceeded the pod's, the kubelet would SIGKILL mid-drain
+  # and the graceful shutdown would be decorative.
+  SHUTDOWN_GRACE_PERIOD_MS: "15000"
+  REQUEST_TIMEOUT_MS: "10000"
+  CORS_ALLOWED_ORIGINS: "https://app.example.com"
+
+  PG_POOL_MAX: "20"
+  PG_POOL_MIN: "2"
+  PG_IDLE_TIMEOUT_MS: "30000"
+  PG_CONNECT_TIMEOUT_MS: "5000"
+  PG_STATEMENT_TIMEOUT_MS: "5000"
+  # RDS presents a valid ACM-issued certificate; without this the connection is
+  # plaintext across the VPC.
+  PG_SSL: "true"
+
+  REDIS_KEY_PREFIX: "us:"
+  REDIS_CONNECT_TIMEOUT_MS: "2000"
+  # Tighter than the redirect p99 budget (25ms) on purpose: a slow Redis must
+  # trip the breaker and fall through to Postgres rather than spend the whole
+  # latency budget waiting for a reply that is already late.
+  REDIS_COMMAND_TIMEOUT_MS: "250"
+  REDIS_BREAKER_FAILURE_THRESHOLD: "5"
+  REDIS_BREAKER_RESET_TIMEOUT_MS: "10000"
+
+  CACHE_TTL_SECONDS: "3600"
+  CACHE_NEGATIVE_TTL_SECONDS: "30"
+  LOCAL_CACHE_ENABLED: "true"
+  LOCAL_CACHE_MAX_ENTRIES: "10000"
+  LOCAL_CACHE_TTL_MS: "5000"
+
+  SHORT_CODE_LENGTH: "7"
+  SHORT_CODE_ALPHABET: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  SHORT_CODE_MAX_RETRIES: "5"
+  CUSTOM_ALIAS_MIN_LENGTH: "4"
+  CUSTOM_ALIAS_MAX_LENGTH: "32"
+  RESERVED_CODES: "api,health,healthz,ready,live,metrics,docs,admin,static,assets,favicon.ico,robots.txt,_next,openapi"
+
+  DEFAULT_REDIRECT_STATUS: "302"
+  REDIRECT_CACHE_MAX_AGE_SECONDS: "0"
+
+  URL_MAX_LENGTH: "2048"
+  ALLOWED_URL_SCHEMES: "http,https"
+  # Non-negotiable in a cloud environment. Disabled, this pod becomes an SSRF
+  # proxy into 169.254.169.254 and the VPC's private ranges.
+  SSRF_BLOCK_PRIVATE_NETWORKS: "true"
+  SSRF_DNS_TIMEOUT_MS: "2000"
+  BLOCK_SELF_REFERENCING_URLS: "true"
+
+  API_KEY_HEADER: "X-API-Key"
+  API_KEY_PREFIX: "usk_"
+  # Bounds how long a revoked key keeps working across all replicas.
+  API_KEY_CACHE_TTL_SECONDS: "60"
+
+  RATE_LIMIT_ENABLED: "true"
+  RATE_LIMIT_REDIRECT_PER_IP_PER_MIN: "600"
+  RATE_LIMIT_WRITE_PER_KEY_PER_MIN: "60"
+  RATE_LIMIT_READ_PER_KEY_PER_MIN: "300"
+  # Fail OPEN. When Redis is gone the limiter cannot count, and the choice is
+  # between serving unmetered traffic and refusing all of it. The redirect path
+  # is Tier 0 (99.95%); rate-limit precision is not.
+  RATE_LIMIT_FAIL_CLOSED: "false"
+
+  ANALYTICS_ENABLED: "true"
+  ANALYTICS_BUFFER_MAX_EVENTS: "10000"
+  ANALYTICS_FLUSH_INTERVAL_MS: "1000"
+  ANALYTICS_FLUSH_BATCH_SIZE: "500"
+  # A lost click statistic is acceptable; a redirect that blocks on analytics
+  # backpressure is not. Drops are counted and alerted on.
+  ANALYTICS_DROP_ON_FULL: "true"
+  ANALYTICS_RAW_RETENTION_DAYS: "90"
+  ANALYTICS_ROLLUP_INTERVAL_MS: "60000"
+  ANALYTICS_BOT_DETECTION_ENABLED: "true"
+
+  VISITOR_HASH_ROTATION_HOURS: "24"
+  STRIP_REFERRER_QUERY_STRING: "true"
+  GEOIP_ENABLED: "false"
+  GEOIP_DB_PATH: "./data/GeoLite2-Country.mmdb"
+
+  METRICS_ENABLED: "true"
+  METRICS_PATH: "/metrics"
+  TRACING_ENABLED: "true"
+  OTEL_SERVICE_NAME: "url-shortener-api"
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector.observability.svc.cluster.local:4318"
+  # Tracing every redirect at 2,000 RPS costs more than the redirect. Sample
+  # the hot path; the error path is sampled at 100% inside the app.
+  OTEL_TRACES_SAMPLER_ARG: "0.05"
+
+  HEALTH_PATH: "/health"
+  READINESS_PATH: "/ready"
+  LIVENESS_PATH: "/live"
+
+  WORKER_ENABLED: "true"
+  WORKER_CONCURRENCY: "4"
+  JOB_EXPIRED_LINK_SWEEP_CRON: "*/15 * * * *"
+  JOB_ANALYTICS_ROLLUP_CRON: "* * * * *"
+  JOB_RETENTION_PRUNE_CRON: "0 3 * * *"

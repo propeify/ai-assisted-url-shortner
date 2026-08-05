@@ -1,0 +1,116 @@
+{{- if .Values.networkPolicy.enabled }}
+# Default-deny first, explicit allows after. The opposite ordering fails open:
+# a pod added to this namespace next quarter should be unreachable until
+# someone deliberately says otherwise.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "url-shortener.fullname" . }}-default-deny
+  labels:
+    {{- include "url-shortener.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "url-shortener.fullname" . }}-api-ingress
+  labels:
+    {{- include "url-shortener.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "url-shortener.api.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    # Only the ingress controller may reach port 3000. This is precisely what
+    # makes TRUST_PROXY=true safe — if any pod could connect directly, it could
+    # forge X-Forwarded-For and walk through per-IP rate limiting.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.ingressControllerNamespace }}
+      ports:
+        - protocol: TCP
+          port: 3000
+    # Separate rule so that cutting ingress-controller access during an
+    # incident does not simultaneously blind monitoring.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.prometheusNamespace }}
+      ports:
+        - protocol: TCP
+          port: 3000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "url-shortener.fullname" . }}-egress
+  labels:
+    {{- include "url-shortener.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "url-shortener.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    # DNS first. Omit it and every rule below fails at resolution, presenting
+    # as a database outage.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # RDS and ElastiCache are outside the cluster, so by CIDR. The instance
+    # metadata address is excluded explicitly: an SSRF that reached it would
+    # return IAM credentials for the node role.
+    - to:
+        - ipBlock:
+            cidr: {{ .Values.networkPolicy.dataPlaneCidr }}
+            except:
+              - 169.254.169.254/32
+      ports:
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 6379
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.prometheusNamespace }}
+      ports:
+        - protocol: TCP
+          port: 4318
+    # Outbound for the SSRF pre-flight check on link creation. Public internet
+    # only — every private range is carved out so a bug in the application-level
+    # SSRF guard cannot turn this pod into an internal port scanner. Defence in
+    # depth: the app already rejects these destinations.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+              - 100.64.0.0/10
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 80
+{{- end }}

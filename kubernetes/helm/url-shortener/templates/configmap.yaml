@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "url-shortener.configMapName" . }}
+  labels:
+    {{- include "url-shortener.labels" . | nindent 4 }}
+data:
+  # Every value is quoted. Kubernetes requires ConfigMap data to be strings,
+  # and an unquoted `LOG_PRETTY: false` or `HTTP_PORT: 3000` renders as a bool
+  # or an int and fails the apply — a class of error that only shows up at
+  # deploy time, never at lint time.
+  {{- range $key, $value := .Values.config }}
+  {{ $key }}: {{ $value | quote }}
+  {{- end }}
+  # Derived rather than configured, so the version reported by /health can
+  # never disagree with the chart that deployed it.
+  SERVICE_VERSION: {{ .Chart.AppVersion | quote }}

@@ -1,0 +1,50 @@
+# Raw manifests for the url-shortener workload.
+#
+# These are the reference implementation: what the cluster should contain,
+# expressed without templating so it is reviewable line by line. The Helm chart
+# in kubernetes/helm/ renders the same shapes with per-environment values and is
+# what CD actually deploys. Keeping both is intentional — the base is the thing
+# an incident responder reads at 3am; the chart is the thing a pipeline runs.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: url-shortener
+
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - api-deployment.yaml
+  - api-service.yaml
+  - worker-deployment.yaml
+  - hpa.yaml
+  - pdb.yaml
+  - ingress.yaml
+  - networkpolicy.yaml
+  # secret.example.yaml is NOT listed. It contains deliberately invalid
+  # placeholders; the real Secret is projected from AWS Secrets Manager by the
+  # External Secrets Operator. Adding it here would make `kustomize build |
+  # kubectl apply` overwrite live credentials with junk.
+
+labels:
+  - includeSelectors: false
+    pairs:
+      app.kubernetes.io/part-of: url-shortener
+      app.kubernetes.io/managed-by: kustomize
+
+images:
+  # The one value a fork must change. Overlays and the CD pipeline override the
+  # tag via `kustomize edit set image`; the digest is what production should
+  # ultimately pin to, since a tag can be moved after it has been scanned.
+  - name: ghcr.io/example-org/ai-assisted-url-shortener/backend
+    newTag: 0.1.0
+
+configMapGenerator: []
+secretGenerator: []
+
+generatorOptions:
+  # Without this, kustomize appends a content hash to generated names and every
+  # config change forces a rollout. That is usually desirable — but these
+  # manifests reference the ConfigMap by a fixed name from envFrom, and the
+  # External Secrets Operator writes the Secret out-of-band under a fixed name
+  # too, so hashing would break both references.
+  disableNameSuffixHash: true

@@ -1,0 +1,261 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: url-shortener-api
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/name: url-shortener
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: url-shortener
+# The pod never calls the Kubernetes API. Mounting a token anyway hands a
+# credential to anything that achieves RCE in the container, for no benefit.
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: url-shortener-api
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/name: url-shortener
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: url-shortener
+spec:
+  # Three, not two: the PodDisruptionBudget below requires 2 available, so at 2
+  # replicas a single voluntary eviction (node drain, cluster upgrade) would be
+  # blocked forever. Three is also the minimum that spreads across 3 AZs.
+  replicas: 3
+  revisionHistoryLimit: 5
+  # If a rollout is still not Available after 10 minutes, stop waiting. The CD
+  # pipeline keys its automatic rollback off `kubectl rollout status` timing
+  # out, so an unbounded progressDeadline would hang the pipeline instead of
+  # failing it.
+  progressDeadlineSeconds: 600
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: url-shortener
+      app.kubernetes.io/component: api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # maxUnavailable 0 keeps full capacity throughout the rollout: new pods
+      # must pass readiness before any old pod is removed. maxSurge 1 rather
+      # than 25% so a rollout costs one extra pod's worth of resource
+      # regardless of how far the HPA has scaled out.
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: url-shortener
+        app.kubernetes.io/component: api
+        app.kubernetes.io/part-of: url-shortener
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "3000"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: url-shortener-api
+      automountServiceAccountToken: false
+      # 40s > preStop 5s + in-app drain 5s + REQUEST_TIMEOUT_MS 10s + connection
+      # teardown, with margin. If this were shorter than the app's own shutdown
+      # budget the kubelet would SIGKILL mid-drain and every deploy would drop
+      # in-flight requests (NFR-11: no 5xx during deploy).
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        # DoNotSchedule across zones: the whole point of a 3-AZ RDS and a 3-AZ
+        # node group is that losing one AZ costs a third of capacity, not all
+        # of it. Hard constraint because the cluster is provisioned with 3 AZs,
+        # so it is always satisfiable.
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: url-shortener
+              app.kubernetes.io/component: api
+        # Per-node spread is ScheduleAnyway: on a small or partially-cordoned
+        # cluster, refusing to schedule is worse than two replicas sharing a
+        # node. Preference, not a guarantee.
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: url-shortener
+              app.kubernetes.io/component: api
+
+      initContainers:
+        # Migrations run to completion before the API container starts, so a
+        # pod can never serve traffic against a schema it does not expect.
+        #
+        # Running this on EVERY replica is safe and intentional: the migration
+        # runner takes a PostgreSQL session-level advisory lock (key 8675309)
+        # before touching anything, so the first pod applies the migrations and
+        # the other two block, acquire the lock, observe nothing pending, and
+        # exit. Without that lock three simultaneous replicas race and the
+        # usual outcome is a half-applied schema.
+        #
+        # The runner also verifies a SHA-256 checksum per applied migration and
+        # refuses to proceed if an already-applied file was edited — which is
+        # why this failing should block the rollout rather than be retried past.
+        - name: migrate
+          image: ghcr.io/example-org/ai-assisted-url-shortener/backend:0.1.0
+          imagePullPolicy: IfNotPresent
+          command: ["node", "dist/infrastructure/db/migrate.js", "up"]
+          envFrom:
+            - configMapRef:
+                name: url-shortener-config
+            - secretRef:
+                name: url-shortener-secrets
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1000
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+
+      containers:
+        - name: api
+          image: ghcr.io/example-org/ai-assisted-url-shortener/backend:0.1.0
+          imagePullPolicy: IfNotPresent
+          # Inherited from the image (dumb-init as PID 1, node dist/index.js).
+          # Overriding `command` here would replace dumb-init and silently
+          # break SIGTERM forwarding — the thing graceful shutdown depends on.
+          ports:
+            - name: http
+              containerPort: 3000
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: url-shortener-config
+            - secretRef:
+                name: url-shortener-secrets
+          env:
+            # Surfaced in logs and metrics so an incident can be traced to a
+            # specific replica without correlating IPs after the pod is gone.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              # 4x the request, not a tight ceiling. CFS throttling on a
+              # latency-sensitive event loop shows up directly as p99 tail, so
+              # the limit exists to contain a runaway process, not to shape
+              # normal traffic. The request is what the scheduler and the HPA
+              # actually reason about.
+              cpu: "1"
+              # Memory limit == a real ceiling because memory is incompressible:
+              # exceeding it must OOM-kill one pod rather than push the node
+              # into reclaim and degrade every pod on it.
+              memory: 512Mi
+          # Liveness asks one question: is the event loop still turning?
+          # It deliberately hits /live, which performs NO dependency checks.
+          # Pointing liveness at /ready is the classic outage amplifier: a
+          # Postgres blip would make the kubelet kill all three healthy
+          # replicas and turn a recoverable dependency incident into a
+          # cluster-wide crash-loop.
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          # Readiness checks Postgres ONLY. Redis being down costs latency, not
+          # correctness — the redirect path falls through to Postgres via the
+          # circuit breaker. Marking pods unready for a Redis outage would pull
+          # the entire service out of the load balancer to protect against
+          # something the architecture already survives.
+          #
+          # It also returns 503 as soon as shutdown begins, which is what lets
+          # the load balancer drain a terminating pod.
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            # 2, not the default 3: shaving ~5s off how long a draining or
+            # newly-unhealthy pod keeps receiving traffic.
+            failureThreshold: 2
+            successThreshold: 1
+          # Startup probe holds liveness off until the process has bound.
+          # Without it, slow boots (cold JIT, DNS, pool warmup) get killed by
+          # liveness before they ever finish starting, which looks exactly like
+          # a crash-loop and is diagnosed as one. 30 x 2s = 60s of headroom.
+          startupProbe:
+            httpGet:
+              path: /live
+              port: http
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 30
+          lifecycle:
+            preStop:
+              exec:
+                # Endpoint removal is asynchronous: when a pod starts
+                # terminating, kube-proxy, the ingress controller and any
+                # external LB each learn about it independently and at their
+                # own pace. This sleep keeps the pod fully serving during that
+                # window. The app's own 5s post-SIGTERM drain is a second,
+                # independent layer — this one covers the gap BEFORE SIGTERM is
+                # even sent. Skipping it is the usual cause of 502s on deploy.
+                command: ["/bin/sh", "-c", "sleep 5"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            # The image is immutable at runtime. An attacker who achieves RCE
+            # cannot drop a binary on disk and persist it.
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1000
+            capabilities:
+              # The process binds 3000, not a privileged port, so it needs
+              # nothing — not even NET_BIND_SERVICE.
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            # readOnlyRootFilesystem means Node still needs somewhere writable
+            # for temp files. An emptyDir is scoped to the pod and vanishes
+            # with it, unlike a writable root.
+            - name: tmp
+              mountPath: /tmp
+
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi

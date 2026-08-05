@@ -1,0 +1,65 @@
+{{- if .Values.autoscaling.enabled }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "url-shortener.fullname" . }}-api
+  labels:
+    {{- include "url-shortener.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "url-shortener.fullname" . }}-api
+  # The floor must stay above the PDB's minAvailable, or the autoscaler can
+  # shrink the fleet to a size where no voluntary eviction is ever permitted
+  # and every node drain deadlocks.
+  minReplicas: {{ .Values.autoscaling.minReplicas }}
+  # A database constraint expressed as a replica count:
+  # maxReplicas x PG_POOL_MAX must stay inside RDS max_connections.
+  maxReplicas: {{ .Values.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          # Well below saturation. Queueing delay on an event loop rises long
+          # before CPU tops out, so scaling at 80% means scaling after the p99
+          # has already breached its budget.
+          averageUtilization: {{ .Values.autoscaling.targetCPUUtilizationPercentage }}
+    {{- if .Values.autoscaling.customMetric.enabled }}
+    # CPU alone under-reads an I/O-bound service: a replica can be saturated on
+    # in-flight requests at modest CPU. Requests-per-pod is the quantity the
+    # latency budget was actually derived from.
+    - type: Pods
+      pods:
+        metric:
+          name: {{ .Values.autoscaling.customMetric.name }}
+        target:
+          type: AverageValue
+          averageValue: {{ .Values.autoscaling.customMetric.targetAverageValue | quote }}
+    {{- end }}
+  behavior:
+    scaleUp:
+      # Short. A viral link reaches peak in seconds and every new pod starts
+      # with a cold in-process LRU, so late scaling costs twice.
+      stabilizationWindowSeconds: {{ .Values.autoscaling.behavior.scaleUpStabilizationSeconds }}
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 30
+        - type: Pods
+          value: 4
+          periodSeconds: 30
+      selectPolicy: Max
+    scaleDown:
+      # Long. Shrinking eagerly discards warm caches and, on bursty traffic,
+      # produces a flap that keeps the whole fleet permanently cold.
+      stabilizationWindowSeconds: {{ .Values.autoscaling.behavior.scaleDownStabilizationSeconds }}
+      policies:
+        - type: Percent
+          value: 25
+          periodSeconds: 60
+      selectPolicy: Min
+{{- end }}

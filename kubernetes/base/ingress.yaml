@@ -1,0 +1,81 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: url-shortener
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/name: url-shortener
+    app.kubernetes.io/part-of: url-shortener
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-production
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    # HSTS is also set by the app, but only on responses it actually produces.
+    # Setting it at the edge covers the 502/503 pages the app never sees.
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+
+    # A redirect is a sub-25ms operation. A 60s proxy timeout means a wedged
+    # upstream holds a worker connection for a minute; 10s matches the app's
+    # own REQUEST_TIMEOUT_MS so neither side waits on a request the other has
+    # already abandoned.
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "3"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "10"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "10"
+
+    # Retry the next upstream when a pod is draining. Combined with the
+    # preStop sleep this is what turns a rollout from "some 502s" into none:
+    # `non_idempotent` is deliberately ABSENT, so POSTs are never replayed
+    # against a second backend — a retried link creation would double-create.
+    nginx.ingress.kubernetes.io/proxy-next-upstream: "error timeout http_502 http_503"
+    nginx.ingress.kubernetes.io/proxy-next-upstream-tries: "2"
+    nginx.ingress.kubernetes.io/proxy-next-upstream-timeout: "5"
+
+    # Matches the app's bodyLimit. Rejecting oversized bodies at the edge keeps
+    # them off the event loop entirely.
+    nginx.ingress.kubernetes.io/proxy-body-size: "64k"
+
+    # Edge rate limit is a crude backstop several times looser than the
+    # application's per-IP limit. It exists to absorb volumetric floods before
+    # they reach Redis; precise, per-key accounting stays in the app.
+    nginx.ingress.kubernetes.io/limit-rps: "2000"
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: "5"
+
+    # Least-connections rather than round-robin: redirect latencies are
+    # bimodal (LRU hit vs Postgres fallthrough), and round-robin keeps feeding
+    # requests to a pod that is already stuck behind slow ones.
+    nginx.ingress.kubernetes.io/load-balance: "ewma"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - s.example.com
+        - api.example.com
+      secretName: url-shortener-tls
+  rules:
+    # The short-link host. Everything under / is the redirect catch-all, so
+    # this host must NOT also serve the write API — a shared host would put a
+    # Tier 1 surface behind a Tier 0 hostname and make one blast radius out of
+    # two.
+    - host: s.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: url-shortener-api
+                port:
+                  name: http
+    - host: api.example.com
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: url-shortener-api
+                port:
+                  name: http
+          # /health, /ready, /live and /metrics are intentionally NOT routed
+          # here. They are operator surfaces reachable in-cluster only; exposing
+          # /health publicly leaks pool sizes, circuit state and buffer depths,
+          # and exposing /metrics leaks the full traffic profile.

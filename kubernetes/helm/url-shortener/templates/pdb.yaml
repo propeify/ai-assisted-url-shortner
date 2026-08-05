@@ -1,0 +1,49 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+{{- if lt (int .Values.podDisruptionBudget.minAvailable) (int .Values.autoscaling.minReplicas) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "url-shortener.fullname" . }}-api
+  labels:
+    {{- include "url-shortener.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  # An absolute count, not a percentage. With the HPA free to reach 40, "50%"
+  # would authorise twenty simultaneous evictions — a rolling outage that the
+  # eviction API would happily grant.
+  #
+  # The value keeps two replicas serving through any voluntary disruption.
+  # Combined with 3-AZ spread, that means an AZ loss and a node drain can
+  # coincide without leaving the Tier 0 redirect path on a single pod, which is
+  # one OOM-kill from a full outage on a 99.95% target.
+  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "url-shortener.api.selectorLabels" . | nindent 6 }}
+  # Already-unready pods contribute no capacity, so letting them be evicted
+  # stops a node drain stalling on pods that will never recover.
+  unhealthyPodEvictionPolicy: AlwaysAllow
+{{- else }}
+{{- fail (printf "podDisruptionBudget.minAvailable (%v) must be LESS than autoscaling.minReplicas (%v), or no voluntary eviction is ever permitted and every node drain deadlocks." .Values.podDisruptionBudget.minAvailable .Values.autoscaling.minReplicas) }}
+{{- end }}
+{{- end }}
+{{- if .Values.worker.enabled }}
+---
+# The worker runs a single replica, so any budget that protected it would block
+# every node drain. maxUnavailable 1 is a documented no-op: it never blocks,
+# and it means raising the worker replica count later starts from an explicit
+# budget rather than none. The work is idempotent and resumable; a few minutes
+# of downtime costs rollup lag and nothing user-visible.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "url-shortener.fullname" . }}-worker
+  labels:
+    {{- include "url-shortener.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "url-shortener.worker.selectorLabels" . | nindent 6 }}
+{{- end }}

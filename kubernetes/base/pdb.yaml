@@ -1,0 +1,53 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: url-shortener-api
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/name: url-shortener
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: url-shortener
+spec:
+  # minAvailable 2, not maxUnavailable 1 and not a percentage.
+  #
+  # Two survivors is the point: with 3 replicas across 3 AZs, an AZ failure
+  # already costs one. A voluntary disruption (node drain, cluster upgrade,
+  # spot reclaim) must not be allowed to remove a second one at the same time
+  # and leave the Tier 0 redirect path on a single pod — one pod means one
+  # OOM-kill away from a full outage on a 99.95% path.
+  #
+  # An absolute number rather than a percentage because the HPA changes the
+  # replica count: "50%" would silently permit 20 simultaneous evictions once
+  # the fleet has scaled to 40, which is a rolling outage with extra steps.
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: url-shortener
+      app.kubernetes.io/component: api
+  # Pods that are already unready contribute nothing, so allowing the eviction
+  # controller to remove them unblocks a drain that would otherwise stall on
+  # pods that will never become healthy.
+  unhealthyPodEvictionPolicy: AlwaysAllow
+---
+# No PDB for the worker, and that is a decision rather than an omission: it
+# runs a single replica, so any PDB that protected it would block every node
+# drain outright. Its work is Tier 2, idempotent and resumable, so a few
+# minutes of downtime during a node upgrade costs rollup lag and nothing else.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: url-shortener-worker
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/name: url-shortener
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: url-shortener
+spec:
+  # maxUnavailable 1 with 1 replica is a no-op guard: it documents intent and
+  # never blocks a drain. It exists so that raising the worker replica count
+  # later starts from an explicit budget instead of none.
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: url-shortener
+      app.kubernetes.io/component: worker

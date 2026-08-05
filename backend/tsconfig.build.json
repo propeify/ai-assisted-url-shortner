@@ -1,0 +1,20 @@
+{
+  /* Production build. Identical compiler settings to the development config,
+     with test files excluded so that no test helper, fixture, or fake adapter
+     can be reached from a production bundle. */
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "sourceMap": true,
+    "removeComments": false,
+    "rootDir": "src"
+  },
+  "include": ["src/**/*.ts"],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "src/**/*.test.ts",
+    "src/**/*.spec.ts",
+    "src/**/__tests__/**",
+    "src/testing/**"
+  ]
+}

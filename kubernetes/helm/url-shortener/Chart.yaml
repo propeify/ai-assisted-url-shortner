@@ -1,0 +1,26 @@
+apiVersion: v2
+name: url-shortener
+description: AI-assisted URL shortener — Tier 0 redirect path, Tier 1 write API, Tier 2 async analytics worker
+type: application
+
+# Chart version and app version move independently on purpose. A change to a
+# probe threshold or a resource request is a chart change with no new image;
+# tying them together would force a meaningless image rebuild to ship a config
+# fix during an incident.
+version: 0.1.0
+appVersion: "0.1.0"
+
+kubeVersion: ">=1.27.0-0"
+
+keywords:
+  - url-shortener
+  - redirect
+  - fastify
+
+maintainers:
+  - name: Platform
+    email: infra@propeify.com
+
+annotations:
+  # Consumed by the CD pipeline's release notes step.
+  artifacthub.io/containsSecurityUpdates: "false"

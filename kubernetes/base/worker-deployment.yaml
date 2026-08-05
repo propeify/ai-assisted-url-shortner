@@ -1,0 +1,117 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: url-shortener-worker
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/name: url-shortener
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: url-shortener
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: url-shortener-worker
+  namespace: url-shortener
+  labels:
+    app.kubernetes.io/name: url-shortener
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: url-shortener
+spec:
+  # ONE replica, deliberately. The jobs are idempotent, so a second replica
+  # would be correct — but it would double the scan/rollup load on Postgres for
+  # no throughput gain, and rollups are already batched. This is Tier 2 work:
+  # a few minutes of lag while a replacement pod schedules is acceptable, and
+  # the redirect path is unaffected because expiry is ALSO enforced on read.
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: url-shortener
+      app.kubernetes.io/component: worker
+  strategy:
+    # Recreate, not RollingUpdate. With one replica a rolling update briefly
+    # runs old and new together; the jobs would overlap and contend on the same
+    # rows. Stopping first costs a short gap that Tier 2 can absorb.
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: url-shortener
+        app.kubernetes.io/component: worker
+        app.kubernetes.io/part-of: url-shortener
+      annotations:
+        # The worker exposes no HTTP listener, so there is nothing to scrape.
+        # Stated explicitly so a cluster-wide scrape rule does not generate a
+        # permanently-down target and a permanently-firing alert.
+        prometheus.io/scrape: "false"
+    spec:
+      serviceAccountName: url-shortener-worker
+      automountServiceAccountToken: false
+      # Matches the API. The worker waits for in-flight job passes to finish
+      # rather than killing them mid-transaction; a pass that is deleting a
+      # batch of expired rows should complete or roll back, not be severed.
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          # Same image as the API — one artefact to build, scan and promote, and
+          # no way for the two to drift to different dependency versions. Only
+          # the command differs.
+          image: ghcr.io/example-org/ai-assisted-url-shortener/backend:0.1.0
+          imagePullPolicy: IfNotPresent
+          # `args` not `command`, so dumb-init remains PID 1 and still forwards
+          # SIGTERM. Replacing `command` would break the graceful stop.
+          args: ["node", "dist/worker.js"]
+          envFrom:
+            - configMapRef:
+                name: url-shortener-config
+            - secretRef:
+                name: url-shortener-secrets
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            # The worker must not run the API's HTTP listener.
+            - name: SERVICE_NAME
+              value: "url-shortener-worker"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              # A hard CPU limit is fine here, unlike the API: this is batch
+              # work with no latency budget, so throttling costs a slower
+              # rollup rather than a visible p99 regression.
+              cpu: 500m
+              memory: 512Mi
+          # No HTTP server, so no httpGet probe is possible. A liveness probe
+          # on a process with no listener would have to be an exec, and the only
+          # honest exec check ("is pid 1 alive?") is what the kubelet already
+          # does. A wedged job pass is caught by alerting on rollup lag, not by
+          # a probe that cannot see it.
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1000
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi

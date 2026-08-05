@@ -1,0 +1,347 @@
+# =============================================================================
+# Default values. These are DEVELOPMENT-SAFE defaults, not production ones.
+#
+# The reasoning: a chart whose defaults are production values will, sooner or
+# later, deploy production settings to a scratch namespace because someone
+# forgot a -f. Defaults here are cheap and permissive; values-production.yaml
+# tightens every one of them and is required for the production release.
+# =============================================================================
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: ghcr.io/example-org/ai-assisted-url-shortener/backend
+  # Empty means "use .Chart.AppVersion". CD overrides this with an immutable
+  # digest so a moved tag cannot change what is already deployed.
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  # The pods never call the Kubernetes API. A mounted token is a credential
+  # handed to anything that achieves RCE, for no benefit.
+  automountToken: false
+
+# -----------------------------------------------------------------------------
+# API workload — Tier 0 (redirect) and Tier 1 (write)
+# -----------------------------------------------------------------------------
+api:
+  replicaCount: 3
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      # Deliberately loose relative to the request. CFS throttling on an event
+      # loop shows up as p99 tail latency; the limit is a runaway guard, not a
+      # traffic shaper.
+      cpu: "1"
+      memory: 512Mi
+
+  # 40s covers preStop (5s) + in-app drain (5s) + REQUEST_TIMEOUT_MS (10s) +
+  # teardown. Shorter than the app's own budget means SIGKILL mid-drain.
+  terminationGracePeriodSeconds: 40
+
+  # Covers the window between the pod entering Terminating and every proxy
+  # having noticed. This runs BEFORE SIGTERM, so it is additive to the app's
+  # own drain delay rather than overlapping it.
+  preStopSleepSeconds: 5
+
+  probes:
+    liveness:
+      # /live performs no dependency checks. Pointing liveness at /ready would
+      # let a Postgres blip kill every healthy replica.
+      path: /live
+      periodSeconds: 10
+      timeoutSeconds: 2
+      failureThreshold: 3
+    readiness:
+      # /ready checks Postgres only — Redis down is degraded, not unready.
+      path: /ready
+      periodSeconds: 5
+      timeoutSeconds: 2
+      failureThreshold: 2
+    startup:
+      path: /live
+      periodSeconds: 2
+      timeoutSeconds: 2
+      # 60s of boot headroom before liveness engages, so a slow start is not
+      # misdiagnosed as a crash-loop.
+      failureThreshold: 30
+
+  strategy:
+    # Full capacity is retained throughout a rollout.
+    maxUnavailable: 0
+    maxSurge: 1
+
+  topologySpread:
+    enabled: true
+    # Hard across zones (the cluster has 3), soft across nodes (so a small or
+    # cordoned cluster still schedules).
+    zoneWhenUnsatisfiable: DoNotSchedule
+    nodeWhenUnsatisfiable: ScheduleAnyway
+
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# -----------------------------------------------------------------------------
+# Worker — Tier 2 batch jobs
+# -----------------------------------------------------------------------------
+worker:
+  enabled: true
+  # One replica. Jobs are idempotent so more would be correct, but would double
+  # the scan load on Postgres for no throughput gain.
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 192Mi
+    limits:
+      # A hard CPU limit is acceptable here: batch work has no latency budget.
+      cpu: 500m
+      memory: 512Mi
+  terminationGracePeriodSeconds: 40
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# -----------------------------------------------------------------------------
+# Schema migrations
+# -----------------------------------------------------------------------------
+migrations:
+  enabled: true
+  # `initContainer` runs migrations in every API pod; the runner's PostgreSQL
+  # advisory lock serialises them so concurrent replicas are safe.
+  # `hook` runs them once as a pre-install/pre-upgrade Helm Job instead, which
+  # fails the release before any pod is replaced — preferable in production,
+  # where a bad migration should abort the deploy rather than crash-loop it.
+  mode: initContainer
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 256Mi
+
+service:
+  type: ClusterIP
+  port: 80
+  annotations: {}
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-staging
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "3"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "10"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "10"
+    nginx.ingress.kubernetes.io/proxy-body-size: 64k
+    # `non_idempotent` is intentionally absent: retrying a POST against a
+    # second backend would double-create a link.
+    nginx.ingress.kubernetes.io/proxy-next-upstream: "error timeout http_502 http_503"
+  tls:
+    enabled: true
+    secretName: url-shortener-tls
+  hosts:
+    # Short-link host: the redirect catch-all owns / here, so this host must
+    # not also serve the write API.
+    - host: s.dev.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+    - host: api.dev.example.com
+      paths:
+        - path: /api
+          pathType: Prefix
+
+autoscaling:
+  enabled: true
+  # Floor matches the PDB's minAvailable + 1. An HPA that can reach 2 would
+  # deadlock the next node drain.
+  minReplicas: 3
+  # Sized against the DB connection pool (maxReplicas x PG_POOL_MAX), not
+  # against traffic. Scaling past the database's connection limit turns a
+  # traffic spike into an outage.
+  maxReplicas: 20
+  targetCPUUtilizationPercentage: 60
+  customMetric:
+    enabled: true
+    # Exposed by prometheus-adapter from the app's `redirect_total` counter.
+    name: redirect_requests_per_second
+    targetAverageValue: "350"
+  behavior:
+    scaleUpStabilizationSeconds: 30
+    # Long, because scaling down discards warm in-process LRU caches.
+    scaleDownStabilizationSeconds: 300
+
+podDisruptionBudget:
+  enabled: true
+  # Absolute, not a percentage: with the HPA able to reach 20+, "50%" would
+  # permit ten simultaneous evictions.
+  minAvailable: 2
+
+networkPolicy:
+  enabled: true
+  ingressControllerNamespace: ingress-nginx
+  prometheusNamespace: observability
+  # RDS/ElastiCache live outside the cluster, so egress is by CIDR.
+  dataPlaneCidr: 10.0.0.0/16
+
+metrics:
+  enabled: true
+  path: /metrics
+  serviceMonitor:
+    # Off by default: enabling it without the Prometheus Operator CRDs installed
+    # fails the render. Production turns it on.
+    enabled: false
+    interval: 30s
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 1000
+  capabilities:
+    drop: ["ALL"]
+  seccompProfile:
+    type: RuntimeDefault
+
+# -----------------------------------------------------------------------------
+# Application configuration — the non-secret half of .env.example.
+# Rendered into a ConfigMap and consumed via envFrom.
+# -----------------------------------------------------------------------------
+config:
+  NODE_ENV: production
+  SERVICE_NAME: url-shortener-api
+  LOG_LEVEL: info
+  LOG_PRETTY: "false"
+  HTTP_HOST: 0.0.0.0
+  HTTP_PORT: "3000"
+  SHORTENER_BASE_URL: https://s.dev.example.com
+  # Safe only because NetworkPolicy restricts port 3000 to the ingress
+  # controller. Otherwise any pod could forge X-Forwarded-For past rate limits.
+  TRUST_PROXY: "true"
+  SHUTDOWN_GRACE_PERIOD_MS: "15000"
+  REQUEST_TIMEOUT_MS: "10000"
+  CORS_ALLOWED_ORIGINS: https://app.dev.example.com
+  PG_POOL_MAX: "20"
+  PG_POOL_MIN: "2"
+  PG_IDLE_TIMEOUT_MS: "30000"
+  PG_CONNECT_TIMEOUT_MS: "5000"
+  PG_STATEMENT_TIMEOUT_MS: "5000"
+  PG_SSL: "true"
+  REDIS_KEY_PREFIX: "us:"
+  REDIS_CONNECT_TIMEOUT_MS: "2000"
+  # Tighter than the 25ms redirect p99 budget: a slow Redis must trip the
+  # breaker, not consume the whole budget waiting.
+  REDIS_COMMAND_TIMEOUT_MS: "250"
+  REDIS_BREAKER_FAILURE_THRESHOLD: "5"
+  REDIS_BREAKER_RESET_TIMEOUT_MS: "10000"
+  CACHE_TTL_SECONDS: "3600"
+  CACHE_NEGATIVE_TTL_SECONDS: "30"
+  LOCAL_CACHE_ENABLED: "true"
+  LOCAL_CACHE_MAX_ENTRIES: "10000"
+  LOCAL_CACHE_TTL_MS: "5000"
+  SHORT_CODE_LENGTH: "7"
+  SHORT_CODE_ALPHABET: 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ
+  SHORT_CODE_MAX_RETRIES: "5"
+  CUSTOM_ALIAS_MIN_LENGTH: "4"
+  CUSTOM_ALIAS_MAX_LENGTH: "32"
+  RESERVED_CODES: api,health,healthz,ready,live,metrics,docs,admin,static,assets,favicon.ico,robots.txt,_next,openapi
+  DEFAULT_REDIRECT_STATUS: "302"
+  REDIRECT_CACHE_MAX_AGE_SECONDS: "0"
+  URL_MAX_LENGTH: "2048"
+  ALLOWED_URL_SCHEMES: http,https
+  # Disabling this in a cloud environment turns the service into an SSRF proxy.
+  SSRF_BLOCK_PRIVATE_NETWORKS: "true"
+  SSRF_DNS_TIMEOUT_MS: "2000"
+  BLOCK_SELF_REFERENCING_URLS: "true"
+  API_KEY_HEADER: X-API-Key
+  API_KEY_PREFIX: usk_
+  API_KEY_CACHE_TTL_SECONDS: "60"
+  RATE_LIMIT_ENABLED: "true"
+  RATE_LIMIT_REDIRECT_PER_IP_PER_MIN: "600"
+  RATE_LIMIT_WRITE_PER_KEY_PER_MIN: "60"
+  RATE_LIMIT_READ_PER_KEY_PER_MIN: "300"
+  # Fail open: availability of the Tier 0 path outranks rate-limit precision.
+  RATE_LIMIT_FAIL_CLOSED: "false"
+  ANALYTICS_ENABLED: "true"
+  ANALYTICS_BUFFER_MAX_EVENTS: "10000"
+  ANALYTICS_FLUSH_INTERVAL_MS: "1000"
+  ANALYTICS_FLUSH_BATCH_SIZE: "500"
+  ANALYTICS_DROP_ON_FULL: "true"
+  ANALYTICS_RAW_RETENTION_DAYS: "90"
+  ANALYTICS_ROLLUP_INTERVAL_MS: "60000"
+  ANALYTICS_BOT_DETECTION_ENABLED: "true"
+  VISITOR_HASH_ROTATION_HOURS: "24"
+  STRIP_REFERRER_QUERY_STRING: "true"
+  GEOIP_ENABLED: "false"
+  GEOIP_DB_PATH: ./data/GeoLite2-Country.mmdb
+  METRICS_ENABLED: "true"
+  METRICS_PATH: /metrics
+  TRACING_ENABLED: "false"
+  OTEL_SERVICE_NAME: url-shortener-api
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector.observability.svc.cluster.local:4318
+  OTEL_TRACES_SAMPLER_ARG: "0.05"
+  HEALTH_PATH: /health
+  READINESS_PATH: /ready
+  LIVENESS_PATH: /live
+  WORKER_ENABLED: "true"
+  WORKER_CONCURRENCY: "4"
+  JOB_EXPIRED_LINK_SWEEP_CRON: "*/15 * * * *"
+  JOB_ANALYTICS_ROLLUP_CRON: "* * * * *"
+  JOB_RETENTION_PRUNE_CRON: "0 3 * * *"
+
+# -----------------------------------------------------------------------------
+# Secrets
+# -----------------------------------------------------------------------------
+secrets:
+  # `external` is the only mode used in staging and production: the Secret is
+  # projected from AWS Secrets Manager by the External Secrets Operator, so no
+  # credential ever passes through a values file, a CI log, or `helm get values`.
+  #
+  # `inline` exists for local kind/minikube work only. Values supplied that way
+  # are visible to anyone with `helm get values` on the release.
+  mode: external
+
+  # mode: external
+  existingSecret: url-shortener-secrets
+  externalSecrets:
+    # Refresh so a rotated secret propagates without a redeploy. Pods still
+    # need a restart to pick it up (envFrom is read once at boot) — the CD
+    # pipeline handles that on rotation.
+    refreshInterval: 1h
+    secretStoreRef:
+      name: aws-secrets-manager
+      kind: ClusterSecretStore
+    # Path prefix in AWS Secrets Manager; terraform/modules/secrets creates it.
+    remoteSecretName: url-shortener/dev/app
+
+  # mode: inline — LOCAL ONLY. Empty here so a forgotten override fails the
+  # app's boot validator rather than running on a known-weak key.
+  inline:
+    API_KEY_HASH_PEPPER: ""
+    VISITOR_HASH_SECRET: ""
+    POSTGRES_PASSWORD: ""
+    DATABASE_URL: ""
+    REDIS_URL: ""
+    REDIS_PASSWORD: ""

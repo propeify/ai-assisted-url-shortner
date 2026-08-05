@@ -57,8 +57,10 @@ else
 	C_OFF  :=
 endif
 
-.PHONY: help doctor env up down restart ps logs logs-db logs-redis \
-        psql redis-cli wait-healthy clean nuke structure
+.PHONY: help doctor env up up-full down restart ps logs logs-db logs-redis \
+        psql redis-cli wait-healthy clean nuke structure install build \
+        dev dev-web migrate seed test test-unit test-integration lint \
+        typecheck format verify loadtest
 
 # -----------------------------------------------------------------------------
 help: ## Show available targets
@@ -189,6 +191,64 @@ nuke: clean ## Alias for clean, plus local build artifacts
 	@rm -rf node_modules backend/node_modules frontend/node_modules
 	@rm -rf backend/dist frontend/dist coverage
 	@printf "$(C_GRN)Build artifacts removed.$(C_OFF)\n"
+
+# -----------------------------------------------------------------------------
+# Application
+# -----------------------------------------------------------------------------
+install: ## Install all workspace dependencies
+	@npm ci
+
+build: ## Build backend and frontend
+	@npm run build
+
+dev: ## Run the API in watch mode (needs datastores up)
+	@npm run dev --workspace=backend
+
+dev-web: ## Run the admin console in watch mode
+	@npm run dev --workspace=frontend
+
+migrate: ## Apply pending database migrations
+	@npm run migrate --workspace=backend
+
+seed: ## Create a dev owner and print a one-time API key
+	@npm run seed --workspace=backend
+
+up-full: require-docker env ## Start the entire stack including api, worker and web
+	@$(COMPOSE) up -d --build
+	@$(MAKE) --no-print-directory wait-healthy
+	@printf "$(C_GRN)Stack ready.$(C_OFF)  API http://localhost:$${HTTP_PORT:-3000}  Console http://localhost:$${WEB_PORT:-8080}\n"
+
+# -----------------------------------------------------------------------------
+# Quality gates -- CI runs these same targets
+# -----------------------------------------------------------------------------
+lint: ## Lint every workspace
+	@npm run lint
+
+typecheck: ## Typecheck every workspace
+	@npm run typecheck
+
+format: ## Apply formatting
+	@npm run format
+
+test: ## Run unit tests
+	@npm run test
+
+test-unit: ## Backend unit tests only
+	@npm run test:unit --workspace=backend
+
+test-integration: ## Integration tests (requires PostgreSQL)
+	@npm run test:integration --workspace=backend
+
+verify: ## Every gate, in the order CI runs them
+	@npm run verify
+
+loadtest: ## Measure redirect latency (needs the API running and seeded codes)
+	@printf "$(C_DIM)Usage: make loadtest CODES=abc1234,xyz9876 [URL=http://localhost:3000]$(C_OFF)\n"
+	@node scripts/measure-redirect-latency.mjs \
+		--url $${URL:-http://localhost:3000} \
+		--codes "$(CODES)" \
+		--concurrency $${CONCURRENCY:-50} \
+		--duration $${DURATION:-10}
 
 # -----------------------------------------------------------------------------
 structure: ## Print the repository layout
